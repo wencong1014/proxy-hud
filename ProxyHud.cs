@@ -393,6 +393,7 @@ namespace ProxyHud
         private DateTime _lastProbe = DateTime.MinValue;
         private string _lastChain = "";
         private bool _chainChanged;
+        private bool _forceProbe;
         private int _version;
 
         public Monitor(Config cfg) { _cfg = cfg; _api = new Mihomo(cfg.PipeName, cfg.Secret); }
@@ -507,12 +508,29 @@ namespace ProxyHud
                         try { sel = ParseSelector(_api.Get("/proxies", 1500, 3000)); }
                         catch { }
 
+                        bool selChanged = false;
                         lock (_lock)
                         {
                             _snap.TunEnabled = tun;
                             _snap.MixedPort = port;
-                            if (sel.Length > 0) _snap.SelectorNode = sel;
+                            if (sel.Length > 0 && sel != _snap.SelectorNode)
+                            {
+                                _snap.SelectorNode = sel;
+                                selChanged = true;
+                                // 切换节点后旧的出口数据立刻失效，等新探测结果
+                                _snap.ExitIp = "";
+                                _snap.ExitCountry = "";
+                                _snap.ExitCity = "";
+                                _snap.ExitOk = false;
+                                _snap.ExitTime = DateTime.MinValue;
+                            }
                             _version++;
+                        }
+                        if (selChanged)
+                        {
+                            lock (_lock) { _forceProbe = true; }
+                            _probeWake.Set();
+                            Dbg.Write("selector changed -> " + sel);
                         }
                     }
                     catch (Exception ex2) { Dbg.Write("slow: " + ex2.GetType().FullName + " / " + ex2.Message); }
@@ -529,7 +547,7 @@ namespace ProxyHud
                     _version++;
                 }
 
-                int waitMs = iter < 6 ? 1000 : 5000;
+                int waitMs = iter < 6 ? 1000 : 2000;
                 iter++;
                 for (int i = 0; i < waitMs / 100 && _running; i++) Thread.Sleep(100);
             }
@@ -543,15 +561,16 @@ namespace ProxyHud
                 _probeWake.WaitOne(1000);
                 if (!_running) break;
 
-                bool force;
-                lock (_lock) { force = _chainChanged; _chainChanged = false; }
+                bool force, selForce;
+                lock (_lock) { force = _chainChanged; _chainChanged = false; selForce = _forceProbe; _forceProbe = false; }
 
                 DateTime now = DateTime.UtcNow;
                 double sinceLast = (now - _lastProbe).TotalSeconds;
                 bool due = _lastProbe == DateTime.MinValue || sinceLast >= _cfg.IpCheckIntervalSeconds;
-                // 切换节点触发的探测，最少间隔 120 秒，避免来回抖动
+                // 连接链路变化触发的探测，最少间隔 120 秒，避免来回抖动
                 bool chainDue = force && (_lastProbe == DateTime.MinValue || sinceLast >= 120);
-                if (!due && !chainDue) continue;
+                // 用户明确切换了节点：无视冷却，立刻重新探测出口
+                if (!due && !chainDue && !selForce) continue;
 
                 _lastProbe = now;
                 Probe();
@@ -789,13 +808,31 @@ namespace ProxyHud
             bool proxyOn = tunOn || sysOn;
             string exp = expectedCountry == null ? "" : expectedCountry.Trim();
 
+            string sel = s.SelectorNode == null ? "" : s.SelectorNode;
+            bool selDirect = sel == "DIRECT" || sel == "REJECT" || sel == "REJECT-DROP";
+
             if (s.ExitTime != DateTime.MinValue && !s.ExitOk) return "出口异常";
+            if (selDirect) return "直连";
             if (tunHalf) return "TUN路由缺失";
             if (proxyOn && exp.Length > 0 && s.ExitOk && s.ExitCountry.Length > 0 && s.ExitCountry != exp)
                 return "出口不符(" + s.ExitCountry + ")";
             if (tunOn) return "TUN正常";
             if (sysOn) return "系统代理正常";
             return "直连";
+        }
+
+        // 收起态用的短标签
+        public static string ShortTag(Snapshot s, string expectedCountry)
+        {
+            string v = Verdict(s, expectedCountry);
+            if (v == "TUN正常") return "TUN";
+            if (v == "系统代理正常") return "SYS";
+            if (v == "直连") return "直连";
+            if (v.StartsWith("出口不符", StringComparison.Ordinal)) return "不符";
+            if (v == "TUN路由缺失") return "缺路由";
+            if (v == "出口异常") return "异常";
+            if (v == "权限不足") return "权限";
+            return "×";
         }
         public static bool IsRealProxy(string name)
         {
@@ -1147,23 +1184,12 @@ namespace ProxyHud
         // ---------------- 状态判定
         private void Resolve(Snapshot s, out Color dot, out string badge)
         {
-            bool tunOn = s.TunEnabled && s.TunRoute;
-            bool tunHalf = s.TunEnabled && !s.TunRoute;
-            bool sysOn = s.SysProxyOn;
-            bool proxyOn = tunOn || sysOn;
-            string exp = _cfg.ExpectedCountry == null ? "" : _cfg.ExpectedCountry.Trim();
-
-            if (!s.ApiOk) { dot = C_RED; badge = "内核不可达"; return; }
-            if (s.ExitTime != DateTime.MinValue && !s.ExitOk) { dot = C_RED; badge = "出口探测失败"; return; }
-            if (tunHalf) { dot = C_YELLOW; badge = "TUN 路由缺失"; return; }
-            if (proxyOn && exp.Length > 0 && s.ExitOk && s.ExitCountry.Length > 0 && s.ExitCountry != exp)
-            {
-                dot = C_YELLOW;
-                badge = "出口 " + s.ExitCountry + " 非 " + exp;
-                return;
-            }
-            if (proxyOn) { dot = C_GREEN; badge = tunOn ? "TUN" : "系统代理"; return; }
-            dot = C_GRAY; badge = "直连";
+            string v = Verdict(s);
+            badge = v;
+            if (v == "TUN正常" || v == "系统代理正常") dot = C_GREEN;
+            else if (v == "直连") dot = C_GRAY;
+            else if (v.StartsWith("出口不符", StringComparison.Ordinal) || v == "TUN路由缺失") dot = C_YELLOW;
+            else dot = C_RED;
         }
 
         private static string NodeLabel(Snapshot s)
@@ -1314,15 +1340,8 @@ namespace ProxyHud
             string rate = "↓" + FmtShort(s.DownRate) + " ↑" + FmtShort(s.UpRate);
             DrawT(g, rate, _fBadge, s.ApiOk ? C_GREEN : C_FAINT, new Rectangle(112, 3, 108, 20), StringAlignment.Near);
 
-            string tag;
-            Color tagColor;
-            if (!s.ApiOk) { tag = "×"; tagColor = C_RED; }
-            else if (s.TunEnabled && s.TunRoute) { tag = "TUN"; tagColor = C_GREEN; }
-            else if (s.SysProxyOn) { tag = "SYS"; tagColor = C_GREEN; }
-            else { tag = "直连"; tagColor = C_GRAY; }
-            if (s.ExitOk && s.ExitCountry.Length > 0 && _cfg.ExpectedCountry.Length > 0
-                && s.ExitCountry != _cfg.ExpectedCountry) tagColor = C_YELLOW;
-            DrawT(g, tag, _fBadge, tagColor, new Rectangle(222, 3, 66, 20), StringAlignment.Far);
+            string tag = Judge.ShortTag(s, _cfg.ExpectedCountry);
+            DrawT(g, tag, _fBadge, dot, new Rectangle(222, 3, 66, 20), StringAlignment.Far);
         }
 
         // ---------------- 交互
