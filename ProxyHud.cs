@@ -874,6 +874,13 @@ namespace ProxyHud
         private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int nValue);
         [DllImport("user32.dll")]
         private static extern bool DestroyIcon(IntPtr hIcon);
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOACTIVATE = 0x0010;
 
         private static readonly Color C_BG = Color.FromArgb(255, 20, 22, 26);
         private static readonly Color C_TEXT = Color.FromArgb(255, 229, 231, 235);
@@ -899,6 +906,7 @@ namespace ProxyHud
         private int _lastVersion = -1;
         private Color _lastIconColor = Color.Empty;
         private bool _clickThrough;
+        private int _topTick;
         private string _lastStatusLine = "";
 
         private Font _fNode, _fBadge, _fRate, _fSmall, _fTiny;
@@ -988,7 +996,7 @@ namespace ProxyHud
             }
             bool visible = false;
             foreach (Screen sc in Screen.AllScreens)
-                if (sc.WorkingArea.IntersectsWith(new Rectangle(loc, new Size(80, 24)))) visible = true;
+                if (sc.Bounds.IntersectsWith(new Rectangle(loc, new Size(80, 24)))) visible = true;
             if (!visible) loc = def;
             Location = loc;
         }
@@ -1040,7 +1048,7 @@ namespace ProxyHud
                 Height = targetH;
                 Top = top;
                 // 展开后若超出屏幕底部，向上推回可见区域
-                Rectangle wa = Screen.FromControl(this).WorkingArea;
+                Rectangle wa = Screen.FromControl(this).Bounds;
                 if (Bottom > wa.Bottom) Top = wa.Bottom - Height;
                 if (Top < wa.Top) Top = wa.Top;
             }
@@ -1232,6 +1240,22 @@ namespace ProxyHud
                 _lastVersion = v;
                 Invalidate();
             }
+            // 每 500ms 重新声明一次置顶：任务栏也是 topmost 窗口，
+            // 它被激活时会把本窗口压到下面（拖到任务栏区域后会"消失"）
+            _topTick++;
+            if (_topTick >= 2) { _topTick = 0; ReassertTopMost(); }
+        }
+
+        private void ReassertTopMost()
+        {
+            if (!TopMost) return;
+            if (_dragging) return;
+            if (_menu != null && _menu.Visible) return;
+            try
+            {
+                SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            catch { }
         }
 
         // ---------------- 绘制
@@ -1376,6 +1400,7 @@ namespace ProxyHud
             {
                 _dragging = false;
                 SaveLayout();
+                ReassertTopMost();
             }
         }
 
