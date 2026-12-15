@@ -1,0 +1,1410 @@
+// ProxyHud —— Clash Verge / mihomo 代理状态悬浮窗
+// 纯只读：只调用 mihomo 本地控制接口 + 读取 Windows 自身状态，不修改任何配置、不写注册表。
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Text;
+using System.Globalization;
+using System.IO;
+using System.IO.Pipes;
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace ProxyHud
+{
+    // ---------------------------------------------------------------- 配置
+    internal sealed class Config
+    {
+        public string ExpectedCountry = "US";
+        public int IpCheckIntervalSeconds = 600;
+        public int RateIntervalMs = 1000;
+        public int Opacity = 88;
+        public bool StartCollapsed = false;
+        public string Secret = "set-your-secret";
+        public string PipeName = "";
+
+        public static Config Load(string path)
+        {
+            Config c = new Config();
+            if (!File.Exists(path)) { c.Save(path); return c; }
+            try
+            {
+                foreach (string raw in File.ReadAllLines(path, Encoding.UTF8))
+                {
+                    string line = raw.Trim();
+                    if (line.Length == 0 || line.StartsWith("#") || line.StartsWith(";")) continue;
+                    int eq = line.IndexOf('=');
+                    if (eq <= 0) continue;
+                    string k = line.Substring(0, eq).Trim().ToLowerInvariant();
+                    string v = line.Substring(eq + 1).Trim();
+                    try
+                    {
+                        switch (k)
+                        {
+                            case "expectedcountry": c.ExpectedCountry = v.ToUpperInvariant(); break;
+                            case "ipcheckintervalseconds": c.IpCheckIntervalSeconds = int.Parse(v, CultureInfo.InvariantCulture); break;
+                            case "rateintervalms": c.RateIntervalMs = int.Parse(v, CultureInfo.InvariantCulture); break;
+                            case "opacity": c.Opacity = int.Parse(v, CultureInfo.InvariantCulture); break;
+                            case "startcollapsed": c.StartCollapsed = (v == "1" || v.ToLowerInvariant() == "true"); break;
+                            case "secret": if (v.Length > 0) c.Secret = v; break;
+                            case "pipename": c.PipeName = v; break;
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            if (c.RateIntervalMs < 200) c.RateIntervalMs = 200;
+            if (c.RateIntervalMs > 5000) c.RateIntervalMs = 5000;
+            if (c.IpCheckIntervalSeconds < 30) c.IpCheckIntervalSeconds = 30;
+            if (c.Opacity < 30) c.Opacity = 30;
+            if (c.Opacity > 100) c.Opacity = 100;
+            return c;
+        }
+
+        public void Save(string path)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("# ProxyHud 配置。改完重启程序生效。");
+            sb.AppendLine("");
+            sb.AppendLine("# 期望出口国家（US / JP / HK / SG ...）。留空 = 不判定国家，不做黄色告警");
+            sb.AppendLine("ExpectedCountry=" + ExpectedCountry);
+            sb.AppendLine("");
+            sb.AppendLine("# 出口 IP 探测间隔（秒）。程序启动、切换节点、手动刷新时会额外探测一次");
+            sb.AppendLine("IpCheckIntervalSeconds=" + IpCheckIntervalSeconds.ToString(CultureInfo.InvariantCulture));
+            sb.AppendLine("");
+            sb.AppendLine("# 速率刷新间隔（毫秒，200-5000）");
+            sb.AppendLine("RateIntervalMs=" + RateIntervalMs.ToString(CultureInfo.InvariantCulture));
+            sb.AppendLine("");
+            sb.AppendLine("# 窗口不透明度（30-100）");
+            sb.AppendLine("Opacity=" + Opacity.ToString(CultureInfo.InvariantCulture));
+            sb.AppendLine("");
+            sb.AppendLine("# 启动时是否直接收起（true / false）");
+            sb.AppendLine("StartCollapsed=" + (StartCollapsed ? "true" : "false"));
+            sb.AppendLine("");
+            sb.AppendLine("# mihomo 控制接口凭据。一般不用改");
+            sb.AppendLine("Secret=" + Secret);
+            sb.AppendLine("");
+            sb.AppendLine("# 留空 = 自动发现 \\\\.\\pipe\\verge-mihomo-*");
+            sb.AppendLine("PipeName=" + PipeName);
+            try { File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false)); } catch { }
+        }
+    }
+
+    // ---------------------------------------------------------------- mihomo 管道 HTTP
+    internal sealed class Mihomo
+    {
+        private string _pipe;
+        private readonly string _secret;
+        private readonly object _lock = new object();
+
+        public Mihomo(string configuredPipe, string secret)
+        {
+            _pipe = configuredPipe == null ? "" : configuredPipe.Trim();
+            _secret = secret == null ? "" : secret;
+        }
+
+        public static string Discover()
+        {
+            try
+            {
+                string root = @"\\.\pipe\";
+                foreach (string f in Directory.GetFiles(root))
+                {
+                    string name = f.Substring(root.Length);
+                    if (name.StartsWith("verge-mihomo", StringComparison.OrdinalIgnoreCase)) return name;
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        public string Get(string path, int connectMs, int readMs)
+        {
+            string pipe;
+            lock (_lock) { pipe = _pipe; }
+            if (string.IsNullOrEmpty(pipe))
+            {
+                pipe = Discover();
+                if (string.IsNullOrEmpty(pipe)) throw new InvalidOperationException("找不到 mihomo 命名管道（Verge 未运行？）");
+                lock (_lock) { _pipe = pipe; }
+            }
+            try { return DoGet(pipe, path, connectMs, readMs); }
+            catch
+            {
+                string p2 = Discover();
+                if (!string.IsNullOrEmpty(p2) && p2 != pipe)
+                {
+                    lock (_lock) { _pipe = p2; }
+                    return DoGet(p2, path, connectMs, readMs);
+                }
+                throw;
+            }
+        }
+
+        private string DoGet(string pipe, string path, int connectMs, int readMs)
+        {
+            using (NamedPipeClientStream ps = new NamedPipeClientStream(".", pipe, PipeDirection.InOut, PipeOptions.None))
+            {
+                try
+                {
+                    ps.Connect(connectMs);
+                }
+                catch (Exception ex)
+                {
+                    Dbg.Write("connect '" + pipe + "' len=" + pipe.Length + " ms=" + connectMs
+                        + " -> " + ex.GetType().Name + " / " + ex.Message);
+                    throw;
+                }
+                StringBuilder head = new StringBuilder();
+                head.Append("GET ").Append(path).Append(" HTTP/1.0\r\n");
+                head.Append("Host: localhost\r\n");
+                head.Append("Authorization: Bearer ").Append(_secret).Append("\r\n");
+                head.Append("Accept: application/json\r\n");
+                head.Append("Connection: close\r\n\r\n");
+                byte[] hb = Encoding.UTF8.GetBytes(head.ToString());
+                ps.Write(hb, 0, hb.Length);
+                ps.Flush();
+
+                MemoryStream ms = new MemoryStream();
+                byte[] buf = new byte[65536];
+                while (true)
+                {
+                    System.Threading.Tasks.Task<int> t = ps.ReadAsync(buf, 0, buf.Length);
+                    if (!t.Wait(readMs)) break;
+                    int n = t.Result;
+                    if (n <= 0) break;
+                    ms.Write(buf, 0, n);
+                }
+                byte[] all = ms.ToArray();
+                int sep = IndexOfSeq(all, new byte[] { 13, 10, 13, 10 });
+                string headers = sep >= 0 ? Encoding.ASCII.GetString(all, 0, sep) : "";
+                int start = sep >= 0 ? sep + 4 : 0;
+                byte[] body = new byte[Math.Max(0, all.Length - start)];
+                if (body.Length > 0) Array.Copy(all, start, body, 0, body.Length);
+                if (headers.IndexOf("chunked", StringComparison.OrdinalIgnoreCase) >= 0) body = Dechunk(body);
+                return Encoding.UTF8.GetString(body).Trim();
+            }
+        }
+
+        private static int IndexOfSeq(byte[] data, byte[] seq)
+        {
+            for (int i = 0; i + seq.Length <= data.Length; i++)
+            {
+                bool ok = true;
+                for (int j = 0; j < seq.Length; j++) { if (data[i + j] != seq[j]) { ok = false; break; } }
+                if (ok) return i;
+            }
+            return -1;
+        }
+
+        private static byte[] Dechunk(byte[] data)
+        {
+            MemoryStream outp = new MemoryStream();
+            int i = 0;
+            while (i < data.Length)
+            {
+                int lineEnd = -1;
+                for (int j = i; j + 1 < data.Length; j++) { if (data[j] == 13 && data[j + 1] == 10) { lineEnd = j; break; } }
+                if (lineEnd < 0) break;
+                string line = Encoding.ASCII.GetString(data, i, lineEnd - i).Trim();
+                int semi = line.IndexOf(';');
+                if (semi >= 0) line = line.Substring(0, semi).Trim();
+                int size;
+                if (!int.TryParse(line, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out size)) break;
+                i = lineEnd + 2;
+                if (size == 0) break;
+                int take = Math.Min(size, data.Length - i);
+                outp.Write(data, i, take);
+                i += take + 2;
+            }
+            return outp.ToArray();
+        }
+    }
+
+    // ---------------------------------------------------------------- Windows 本机状态
+    internal static class NetInfo
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MIB_IPFORWARDROW
+        {
+            public int dwForwardDest;
+            public int dwForwardMask;
+            public int dwForwardPolicy;
+            public int dwForwardNextHop;
+            public int dwForwardIfIndex;
+            public int dwForwardType;
+            public int dwForwardProto;
+            public int dwForwardAge;
+            public int dwForwardNextHopAS;
+            public int dwForwardMetric1;
+            public int dwForwardMetric2;
+            public int dwForwardMetric3;
+            public int dwForwardMetric4;
+            public int dwForwardMetric5;
+        }
+
+        [DllImport("iphlpapi.dll", SetLastError = true)]
+        private static extern int GetIpForwardTable(IntPtr pIpForwardTable, ref int pdwSize, bool bOrder);
+
+        // 默认路由是否被 mihomo TUN 接管（next-hop 落在 198.18.0.0/15）
+        public static bool HasTunDefaultRoute()
+        {
+            try
+            {
+                int size = 0;
+                GetIpForwardTable(IntPtr.Zero, ref size, false);
+                if (size <= 0) return false;
+                IntPtr buf = Marshal.AllocHGlobal(size);
+                try
+                {
+                    int ret = GetIpForwardTable(buf, ref size, false);
+                    if (ret != 0) return false;
+                    int count = Marshal.ReadInt32(buf);
+                    int rowSize = Marshal.SizeOf(typeof(MIB_IPFORWARDROW));
+                    long basePtr = buf.ToInt64() + 4;
+                    for (int i = 0; i < count; i++)
+                    {
+                        MIB_IPFORWARDROW row = (MIB_IPFORWARDROW)Marshal.PtrToStructure(
+                            new IntPtr(basePtr + (long)i * rowSize), typeof(MIB_IPFORWARDROW));
+                        if (row.dwForwardDest == 0 && row.dwForwardMask == 0)
+                        {
+                            // MIB_IPFORWARDROW 的地址字段是网络字节序，必须转换
+                            uint nh = (uint)System.Net.IPAddress.NetworkToHostOrder(row.dwForwardNextHop);
+                            if ((nh & 0xFFFE0000u) == 0xC6120000u) return true;
+                        }
+                    }
+                    return false;
+                }
+                finally { Marshal.FreeHGlobal(buf); }
+            }
+            catch { return false; }
+        }
+
+        // 系统代理（IE / WinINET 设置，Verge 写的就是这里）
+        public static bool GetSystemProxy(out string server)
+        {
+            server = "";
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Internet Settings"))
+                {
+                    if (k == null) return false;
+                    object en = k.GetValue("ProxyEnable");
+                    object sv = k.GetValue("ProxyServer");
+                    if (sv != null) server = sv.ToString();
+                    return en != null && Convert.ToInt32(en, CultureInfo.InvariantCulture) != 0;
+                }
+            }
+            catch { return false; }
+        }
+    }
+
+    // ---------------------------------------------------------------- 调试日志
+    internal static class Dbg
+    {
+        public static string Path;
+        private static readonly object L = new object();
+
+        private static string _last;
+        private static DateTime _lastAt = DateTime.MinValue;
+
+        public static void Write(string s)
+        {
+            if (string.IsNullOrEmpty(Path)) return;
+            try
+            {
+                if (s == _last && (DateTime.UtcNow - _lastAt).TotalSeconds < 30) return;
+                _last = s; _lastAt = DateTime.UtcNow;
+                lock (L)
+                {
+                    if (File.Exists(Path))
+                    {
+                        FileInfo fi = new FileInfo(Path);
+                        if (fi.Length > 256 * 1024) File.Delete(Path);
+                    }
+                    File.AppendAllText(Path,
+                        DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture) + " " + s + "\r\n",
+                        new UTF8Encoding(false));
+                }
+            }
+            catch { }
+        }
+    }
+
+    // ---------------------------------------------------------------- 数据快照
+    internal sealed class Snapshot
+    {
+        public bool ApiOk;
+        public string ApiError = "";
+        public double DownRate;
+        public double UpRate;
+        public int Conns;
+        public string ChainNode = "";
+        public string SelectorNode = "";
+        public bool TunEnabled;
+        public int MixedPort;
+        public bool SysProxyOn;
+        public string SysProxyServer = "";
+        public bool TunRoute;
+        public string ExitIp = "";
+        public string ExitCountry = "";
+        public string ExitCity = "";
+        public DateTime ExitTime = DateTime.MinValue;
+        public bool ExitOk;
+        public string ExitError = "";
+
+        public Snapshot Copy()
+        {
+            Snapshot s = new Snapshot();
+            s.ApiOk = ApiOk; s.ApiError = ApiError;
+            s.DownRate = DownRate; s.UpRate = UpRate; s.Conns = Conns;
+            s.ChainNode = ChainNode; s.SelectorNode = SelectorNode;
+            s.TunEnabled = TunEnabled; s.MixedPort = MixedPort;
+            s.SysProxyOn = SysProxyOn; s.SysProxyServer = SysProxyServer;
+            s.TunRoute = TunRoute;
+            s.ExitIp = ExitIp; s.ExitCountry = ExitCountry; s.ExitCity = ExitCity;
+            s.ExitTime = ExitTime; s.ExitOk = ExitOk; s.ExitError = ExitError;
+            return s;
+        }
+    }
+
+    // ---------------------------------------------------------------- 采集器
+    internal sealed class Monitor : IDisposable
+    {
+        private readonly Config _cfg;
+        private readonly Mihomo _api;
+        private readonly object _lock = new object();
+        private readonly Snapshot _snap = new Snapshot();
+        private readonly JavaScriptSerializer _json = new JavaScriptSerializer();
+        private readonly AutoResetEvent _probeWake = new AutoResetEvent(false);
+        private volatile bool _running = true;
+        private Thread _fast, _slow, _geo;
+        private long _lastDown, _lastUp;
+        private DateTime _lastFast = DateTime.MinValue;
+        private DateTime _lastProbe = DateTime.MinValue;
+        private string _lastChain = "";
+        private bool _chainChanged;
+        private int _version;
+
+        public Monitor(Config cfg) { _cfg = cfg; _api = new Mihomo(cfg.PipeName, cfg.Secret); }
+
+        public int Version { get { lock (_lock) { return _version; } } }
+        public Snapshot Current { get { lock (_lock) { return _snap.Copy(); } } }
+
+        public void RequestProbe()
+        {
+            lock (_lock) { _chainChanged = true; }
+            _probeWake.Set();
+        }
+
+        public void Start()
+        {
+            _fast = new Thread(FastLoop); _fast.IsBackground = true; _fast.Name = "hud-fast"; _fast.Start();
+            _slow = new Thread(SlowLoop); _slow.IsBackground = true; _slow.Name = "hud-slow"; _slow.Start();
+            _geo = new Thread(GeoLoop); _geo.IsBackground = true; _geo.Name = "hud-geo"; _geo.Start();
+        }
+
+        public void Dispose()
+        {
+            _running = false;
+            _probeWake.Set();
+            try { if (_fast != null) _fast.Join(1500); } catch { }
+            try { if (_slow != null) _slow.Join(1500); } catch { }
+            try { if (_geo != null) _geo.Join(1500); } catch { }
+            _probeWake.Close();
+        }
+
+        // ---- 速率 / 连接 / 实际链路节点
+        private void FastLoop()
+        {
+            while (_running)
+            {
+                Stopwatch sw = Stopwatch.StartNew();
+                bool apiWasOk;
+                lock (_lock) { apiWasOk = _snap.ApiOk; }
+                int connectMs = apiWasOk ? 2000 : 700;
+                try
+                {
+                    string body = _api.Get("/connections", connectMs, 2000);
+                    long down, up;
+                    int conns;
+                    string chain;
+                    ParseConnections(body, out down, out up, out conns, out chain);
+
+                    lock (_lock)
+                    {
+                        DateTime now = DateTime.UtcNow;
+                        if (_lastFast != DateTime.MinValue && down >= _lastDown && up >= _lastUp)
+                        {
+                            double secs = (now - _lastFast).TotalSeconds;
+                            if (secs > 0.05)
+                            {
+                                _snap.DownRate = (down - _lastDown) / secs;
+                                _snap.UpRate = (up - _lastUp) / secs;
+                            }
+                        }
+                        else { _snap.DownRate = 0; _snap.UpRate = 0; }
+
+                        _lastFast = now; _lastDown = down; _lastUp = up;
+                        _snap.Conns = conns;
+                        _snap.ChainNode = chain;
+                        _snap.ApiOk = true;
+                        _snap.ApiError = "";
+                        if (chain != _lastChain)
+                        {
+                            _lastChain = chain;
+                            if (chain.Length > 0) _chainChanged = true;
+                        }
+                        _version++;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Dbg.Write("fast: " + ex.GetType().FullName + " / " + ex.Message);
+                    lock (_lock)
+                    {
+                        _snap.ApiOk = false;
+                        _snap.ApiError = Friendly(ex);
+                        _snap.DownRate = 0; _snap.UpRate = 0;
+                        _snap.ChainNode = "";
+                        _lastFast = DateTime.MinValue;
+                        _version++;
+                    }
+                }
+                int wait = _cfg.RateIntervalMs - (int)sw.ElapsedMilliseconds;
+                if (wait < 50) wait = 50;
+                Thread.Sleep(wait);
+            }
+        }
+
+        // ---- 内核配置 / 选中节点 / 系统代理 / 路由（5 秒）
+        private void SlowLoop()
+        {
+            int iter = 0;
+            while (_running)
+            {
+                bool apiOk;
+                lock (_lock) { apiOk = _snap.ApiOk; }
+                if (apiOk)
+                {
+                    try
+                    {
+                        string cfgBody = _api.Get("/configs", 1500, 2000);
+                        bool tun = false;
+                        int port = 0;
+                        ParseConfigs(cfgBody, out tun, out port);
+
+                        string sel = "";
+                        try { sel = ParseSelector(_api.Get("/proxies", 1500, 3000)); }
+                        catch { }
+
+                        lock (_lock)
+                        {
+                            _snap.TunEnabled = tun;
+                            _snap.MixedPort = port;
+                            if (sel.Length > 0) _snap.SelectorNode = sel;
+                            _version++;
+                        }
+                    }
+                    catch (Exception ex2) { Dbg.Write("slow: " + ex2.GetType().FullName + " / " + ex2.Message); }
+                }
+
+                string srv;
+                bool sysOn = NetInfo.GetSystemProxy(out srv);
+                bool tunRoute = NetInfo.HasTunDefaultRoute();
+                lock (_lock)
+                {
+                    _snap.SysProxyOn = sysOn;
+                    _snap.SysProxyServer = srv;
+                    _snap.TunRoute = tunRoute;
+                    _version++;
+                }
+
+                int waitMs = iter < 6 ? 1000 : 5000;
+                iter++;
+                for (int i = 0; i < waitMs / 100 && _running; i++) Thread.Sleep(100);
+            }
+        }
+
+        // ---- 出口 IP（低频 + 事件触发）
+        private void GeoLoop()
+        {
+            while (_running)
+            {
+                _probeWake.WaitOne(1000);
+                if (!_running) break;
+
+                bool force;
+                lock (_lock) { force = _chainChanged; _chainChanged = false; }
+
+                DateTime now = DateTime.UtcNow;
+                double sinceLast = (now - _lastProbe).TotalSeconds;
+                bool due = _lastProbe == DateTime.MinValue || sinceLast >= _cfg.IpCheckIntervalSeconds;
+                // 切换节点触发的探测，最少间隔 120 秒，避免来回抖动
+                bool chainDue = force && (_lastProbe == DateTime.MinValue || sinceLast >= 120);
+                if (!due && !chainDue) continue;
+
+                _lastProbe = now;
+                Probe();
+            }
+        }
+
+        private void Probe()
+        {
+            string ip = "", country = "", city = "", err = "";
+            try
+            {
+                string body = HttpGet("https://ipinfo.io/json", 8000);
+                ip = JsonStr(body, "ip");
+                city = JsonStr(body, "city");
+                country = JsonStr(body, "country");
+            }
+            catch (Exception ex) { err = Short(ex.Message); Dbg.Write("probe-ipinfo: " + ex.GetType().FullName + " / " + ex.Message); }
+
+            if (ip.Length == 0)
+            {
+                try
+                {
+                    string trace = HttpGet("https://1.1.1.1/cdn-cgi/trace", 8000);
+                    ip = TraceVal(trace, "ip");
+                    country = TraceVal(trace, "loc");
+                    city = "";
+                    err = "";
+                }
+                catch (Exception ex2) { if (err.Length == 0) err = Short(ex2.Message); }
+            }
+
+            lock (_lock)
+            {
+                _snap.ExitOk = ip.Length > 0;
+                _snap.ExitIp = ip;
+                _snap.ExitCountry = country.ToUpperInvariant();
+                _snap.ExitCity = city;
+                _snap.ExitError = ip.Length > 0 ? "" : err;
+                _snap.ExitTime = DateTime.UtcNow;
+                _version++;
+            }
+        }
+
+        private static string HttpGet(string url, int timeoutMs)
+        {
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
+            req.UserAgent = "ProxyHud/1.0";
+            req.KeepAlive = false;
+            req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
+            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+            using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                return sr.ReadToEnd();
+        }
+
+        // ---- 解析
+        private static void ParseConnections(string json, out long down, out long up, out int conns, out string chain)
+        {
+            down = FindLong(json, "\"downloadTotal\":", 0, json.Length);
+            up = FindLong(json, "\"uploadTotal\":", 0, json.Length);
+            conns = 0;
+            Dictionary<string, long> tally = new Dictionary<string, long>(StringComparer.Ordinal);
+            int idx = 0;
+            while (true)
+            {
+                int p = json.IndexOf("\"chains\":[", idx, StringComparison.Ordinal);
+                if (p < 0) break;
+                conns++;
+                int q = p + 10;
+                int quote = json.IndexOf('"', q);
+                int end = quote >= 0 ? json.IndexOf('"', quote + 1) : -1;
+                if (quote >= 0 && end > quote)
+                {
+                    string first = json.Substring(quote + 1, end - quote - 1);
+                    if (first.Length > 0)
+                    {
+                        long bytes = FindLongBackward(json, "\"download\":", p) + FindLongBackward(json, "\"upload\":", p);
+                        long cur;
+                        tally.TryGetValue(first, out cur);
+                        tally[first] = cur + (bytes > 0 ? bytes : 1);
+                    }
+                }
+                idx = q;
+            }
+            string best = "";
+            long bestVal = -1;
+            foreach (KeyValuePair<string, long> kv in tally)
+                if (kv.Value > bestVal) { bestVal = kv.Value; best = kv.Key; }
+            chain = best;
+        }
+
+        private static void ParseConfigs(string json, out bool tun, out int port)
+        {
+            tun = false;
+            port = 0;
+            int t = json.IndexOf("\"tun\":{", StringComparison.Ordinal);
+            if (t >= 0)
+            {
+                int close = json.IndexOf('}', t);
+                if (close > t)
+                {
+                    string seg = json.Substring(t, close - t);
+                    tun = seg.IndexOf("\"enable\":true", StringComparison.Ordinal) >= 0;
+                }
+            }
+            port = (int)FindLong(json, "\"mixed-port\":", 0, json.Length);
+        }
+
+        private string ParseSelector(string json)
+        {
+            try
+            {
+                Dictionary<string, object> root = _json.DeserializeObject(json) as Dictionary<string, object>;
+                if (root == null) return "";
+                object po;
+                if (!root.TryGetValue("proxies", out po)) return "";
+                Dictionary<string, object> proxies = po as Dictionary<string, object>;
+                if (proxies == null) return "";
+
+                string best = "";
+                int bestScore = int.MinValue;
+                foreach (KeyValuePair<string, object> kv in proxies)
+                {
+                    Dictionary<string, object> p = kv.Value as Dictionary<string, object>;
+                    if (p == null) continue;
+                    object tv, nv;
+                    if (!p.TryGetValue("type", out tv) || tv == null || tv.ToString() != "Selector") continue;
+                    string now = p.TryGetValue("now", out nv) && nv != null ? nv.ToString() : "";
+                    if (now.Length == 0) continue;
+                    int score = 0;
+                    if (kv.Key == "节点选择") score += 100;
+                    if (kv.Key.IndexOf("节点", StringComparison.Ordinal) >= 0) score += 20;
+                    if (kv.Key.IndexOf("Proxy", StringComparison.OrdinalIgnoreCase) >= 0) score += 15;
+                    if (kv.Key == "GLOBAL") score += 5;
+                    if (now == "DIRECT" || now == "REJECT") score -= 50;
+                    if (score > bestScore) { bestScore = score; best = now; }
+                }
+                return best;
+            }
+            catch { return ""; }
+        }
+
+        private static long FindLong(string s, string key, int from, int to)
+        {
+            int p = s.IndexOf(key, from, StringComparison.Ordinal);
+            if (p < 0 || p >= to) return 0;
+            int i = p + key.Length;
+            while (i < s.Length && (s[i] == ' ' || s[i] == '"')) i++;
+            long v = 0;
+            bool any = false;
+            while (i < s.Length && s[i] >= '0' && s[i] <= '9')
+            {
+                v = v * 10 + (s[i] - '0');
+                any = true;
+                i++;
+                if (v > 900000000000000000L) break;
+            }
+            return any ? v : 0;
+        }
+
+        private static long FindLongBackward(string s, string key, int before)
+        {
+            int p = s.LastIndexOf(key, Math.Max(0, before - 1), StringComparison.Ordinal);
+            if (p < 0) return 0;
+            int i = p + key.Length;
+            while (i < s.Length && (s[i] == ' ' || s[i] == '"')) i++;
+            long v = 0;
+            bool any = false;
+            while (i < s.Length && s[i] >= '0' && s[i] <= '9')
+            {
+                v = v * 10 + (s[i] - '0');
+                any = true;
+                i++;
+                if (v > 900000000000000000L) break;
+            }
+            return any ? v : 0;
+        }
+
+        private static string JsonStr(string json, string key)
+        {
+            int p = json.IndexOf("\"" + key + "\"", StringComparison.Ordinal);
+            if (p < 0) return "";
+            int colon = json.IndexOf(':', p);
+            if (colon < 0) return "";
+            int q1 = json.IndexOf('"', colon + 1);
+            if (q1 < 0) return "";
+            int q2 = json.IndexOf('"', q1 + 1);
+            if (q2 < 0) return "";
+            return json.Substring(q1 + 1, q2 - q1 - 1);
+        }
+
+        private static string TraceVal(string trace, string key)
+        {
+            foreach (string raw in trace.Split('\n'))
+            {
+                string line = raw.Trim();
+                if (line.StartsWith(key + "=", StringComparison.Ordinal)) return line.Substring(key.Length + 1).Trim();
+            }
+            return "";
+        }
+
+        private static string Friendly(Exception ex)
+        {
+            if (ex is UnauthorizedAccessException) return "权限不足：程序在低完整性目录";
+            if (ex is TimeoutException) return "内核响应超时";
+            string m = ex.Message == null ? "" : ex.Message;
+            if (m.IndexOf("管道", StringComparison.Ordinal) >= 0) return "内核未运行（Verge 已退出？）";
+            return Short(m);
+        }
+
+        private static string Short(string s)
+        {
+            if (s == null) return "";
+            s = s.Replace("\r", " ").Replace("\n", " ").Trim();
+            return s.Length > 60 ? s.Substring(0, 60) : s;
+        }
+    }
+
+
+    // ---------------------------------------------------------------- 状态判定（可单测）
+    internal static class Judge
+    {
+        public static string Verdict(Snapshot s, string expectedCountry)
+        {
+            if (!s.ApiOk)
+            {
+                if (s.ApiError != null && s.ApiError.IndexOf("权限", StringComparison.Ordinal) >= 0) return "权限不足";
+                return "内核未运行";
+            }
+
+            bool tunOn = s.TunEnabled && s.TunRoute;
+            bool tunHalf = s.TunEnabled && !s.TunRoute;
+            bool sysOn = s.SysProxyOn;
+            bool proxyOn = tunOn || sysOn;
+            string exp = expectedCountry == null ? "" : expectedCountry.Trim();
+
+            if (s.ExitTime != DateTime.MinValue && !s.ExitOk) return "出口异常";
+            if (tunHalf) return "TUN路由缺失";
+            if (proxyOn && exp.Length > 0 && s.ExitOk && s.ExitCountry.Length > 0 && s.ExitCountry != exp)
+                return "出口不符(" + s.ExitCountry + ")";
+            if (tunOn) return "TUN正常";
+            if (sysOn) return "系统代理正常";
+            return "直连";
+        }
+    }
+    // ---------------------------------------------------------------- 悬浮窗
+    internal sealed class HudForm : Form
+    {
+        private const int EXPANDED_H = 106;
+        private const int COLLAPSED_H = 26;
+        private const int W = 300;
+
+        private const int GWL_EXSTYLE = -20;
+        private const int WS_EX_TRANSPARENT = 0x00000020;
+        private const int WS_EX_LAYERED = 0x00080000;
+        private const int WS_EX_TOOLWINDOW = 0x00000080;
+
+        [DllImport("user32.dll")]
+        private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+        [DllImport("user32.dll")]
+        private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int nValue);
+        [DllImport("user32.dll")]
+        private static extern bool DestroyIcon(IntPtr hIcon);
+
+        private static readonly Color C_BG = Color.FromArgb(255, 20, 22, 26);
+        private static readonly Color C_TEXT = Color.FromArgb(255, 229, 231, 235);
+        private static readonly Color C_DIM = Color.FromArgb(255, 122, 128, 140);
+        private static readonly Color C_FAINT = Color.FromArgb(255, 74, 80, 92);
+        private static readonly Color C_GREEN = Color.FromArgb(255, 74, 222, 128);
+        private static readonly Color C_YELLOW = Color.FromArgb(255, 250, 204, 21);
+        private static readonly Color C_RED = Color.FromArgb(255, 239, 68, 68);
+        private static readonly Color C_GRAY = Color.FromArgb(255, 156, 163, 175);
+
+        private readonly Config _cfg;
+        private readonly Monitor _mon;
+        private readonly string _dir;
+        private NotifyIcon _tray;
+        private ContextMenuStrip _menu;
+        private ToolStripMenuItem _miCollapse, _miThrough, _miTop, _miRefresh;
+        private readonly System.Windows.Forms.Timer _ui;
+        private readonly System.Windows.Forms.Timer _iconPulse;
+
+        private bool _collapsed;
+        private bool _dragging;
+        private Point _dragOffset;
+        private int _lastVersion = -1;
+        private Color _lastIconColor = Color.Empty;
+        private bool _clickThrough;
+        private string _lastStatusLine = "";
+
+        private Font _fNode, _fBadge, _fRate, _fSmall, _fTiny;
+
+        public HudForm(Config cfg, Monitor mon, string dir)
+        {
+            _cfg = cfg;
+            _mon = mon;
+            _dir = dir;
+
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.Manual;
+            BackColor = C_BG;
+            DoubleBuffered = true;
+            MinimumSize = new Size(W, COLLAPSED_H);
+            MaximumSize = new Size(W, EXPANDED_H);
+            try { Opacity = _cfg.Opacity / 100.0; } catch { }
+            Text = "ProxyHud";
+
+            _fNode = MakeFont("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
+            _fBadge = MakeFont("Consolas", 8f, FontStyle.Bold);
+            _fRate = MakeFont("Consolas", 10f, FontStyle.Bold);
+            _fSmall = MakeFont("Microsoft YaHei UI", 8.5f, FontStyle.Regular);
+            _fTiny = MakeFont("Microsoft YaHei UI", 8f, FontStyle.Regular);
+
+            LoadLayout();
+            ApplyCollapsed(_collapsed, false);
+            BuildMenu();
+            BuildTray();
+
+            _ui = new System.Windows.Forms.Timer();
+            _ui.Interval = 250;
+            _ui.Tick += delegate { UiTick(); };
+            _ui.Start();
+
+            _iconPulse = new System.Windows.Forms.Timer();
+            _iconPulse.Interval = 2000;
+            _iconPulse.Tick += delegate { UpdateTrayText(); };
+            _iconPulse.Start();
+        }
+
+        private static Font MakeFont(string family, float size, FontStyle style)
+        {
+            try { return new Font(family, size, style, GraphicsUnit.Point); }
+            catch { return new Font(FontFamily.GenericSansSerif, size, style, GraphicsUnit.Point); }
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= WS_EX_TOOLWINDOW;   // 不出现在 Alt-Tab
+                return cp;
+            }
+        }
+
+        // ---------------- 布局记忆
+        private void LoadLayout()
+        {
+            _collapsed = _cfg.StartCollapsed;
+            Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+            Point def = new Point(wa.Right - W - 16, wa.Top + 16);
+            Point loc = def;
+            string p = Path.Combine(_dir, "layout.ini");
+            if (File.Exists(p))
+            {
+                try
+                {
+                    foreach (string raw in File.ReadAllLines(p))
+                    {
+                        string line = raw.Trim();
+                        int eq = line.IndexOf('=');
+                        if (eq <= 0) continue;
+                        string k = line.Substring(0, eq).Trim().ToLowerInvariant();
+                        string v = line.Substring(eq + 1).Trim();
+                        if (k == "x") loc.X = int.Parse(v, CultureInfo.InvariantCulture);
+                        else if (k == "y") loc.Y = int.Parse(v, CultureInfo.InvariantCulture);
+                        else if (k == "collapsed") _collapsed = (v == "1");
+                    }
+                }
+                catch { loc = def; }
+            }
+            bool visible = false;
+            foreach (Screen sc in Screen.AllScreens)
+                if (sc.WorkingArea.IntersectsWith(new Rectangle(loc, new Size(80, 24)))) visible = true;
+            if (!visible) loc = def;
+            Location = loc;
+        }
+
+        private void SaveLayout()
+        {
+            try
+            {
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("x=" + Location.X.ToString(CultureInfo.InvariantCulture));
+                sb.AppendLine("y=" + Location.Y.ToString(CultureInfo.InvariantCulture));
+                sb.AppendLine("collapsed=" + (_collapsed ? "1" : "0"));
+                File.WriteAllText(Path.Combine(_dir, "layout.ini"), sb.ToString(), new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        // ---------------- 圆角
+        private static GraphicsPath RoundRect(Rectangle r, int radius)
+        {
+            int d = radius * 2;
+            GraphicsPath gp = new GraphicsPath();
+            if (radius <= 0) { gp.AddRectangle(r); return gp; }
+            gp.AddArc(r.X, r.Y, d, d, 180, 90);
+            gp.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            gp.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            gp.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            gp.CloseFigure();
+            return gp;
+        }
+
+        private void UpdateShape()
+        {
+            using (GraphicsPath gp = RoundRect(new Rectangle(0, 0, Width, Height), _collapsed ? 7 : 11))
+            {
+                Region old = Region;
+                Region = new Region(gp);
+                if (old != null) old.Dispose();
+            }
+        }
+
+        private void ApplyCollapsed(bool collapsed, bool save)
+        {
+            _collapsed = collapsed;
+            int targetH = collapsed ? COLLAPSED_H : EXPANDED_H;
+            if (Height != targetH)
+            {
+                int top = Top;
+                Height = targetH;
+                Top = top;
+                // 展开后若超出屏幕底部，向上推回可见区域
+                Rectangle wa = Screen.FromControl(this).WorkingArea;
+                if (Bottom > wa.Bottom) Top = wa.Bottom - Height;
+                if (Top < wa.Top) Top = wa.Top;
+            }
+            UpdateShape();
+            Invalidate();
+            if (_miCollapse != null) _miCollapse.Text = _collapsed ? "展开" : "收起";
+            if (save) SaveLayout();
+        }
+
+        // ---------------- 托盘
+        private void BuildTray()
+        {
+            _tray = new NotifyIcon();
+            _tray.Icon = MakeIcon(C_GRAY);
+            _tray.Text = "ProxyHud";
+            _tray.Visible = true;
+            _tray.ContextMenuStrip = _menu;
+            _tray.MouseClick += delegate(object s, MouseEventArgs e)
+            {
+                if (e.Button != MouseButtons.Left) return;
+                if (!Visible) { Show(); return; }
+                ApplyCollapsed(!_collapsed, true);
+            };
+        }
+
+        private Icon MakeIcon(Color c)
+        {
+            using (Bitmap bmp = new Bitmap(16, 16))
+            {
+                using (Graphics g = Graphics.FromImage(bmp))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.Clear(Color.Transparent);
+                    using (SolidBrush b = new SolidBrush(Color.FromArgb(90, c.R, c.G, c.B)))
+                        g.FillEllipse(b, 1, 1, 14, 14);
+                    using (SolidBrush b = new SolidBrush(c))
+                        g.FillEllipse(b, 4, 4, 8, 8);
+                }
+                IntPtr h = bmp.GetHicon();
+                try { return (Icon)Icon.FromHandle(h).Clone(); }
+                finally { DestroyIcon(h); }
+            }
+        }
+
+        private void BuildMenu()
+        {
+            _menu = new ContextMenuStrip();
+            _menu.Font = MakeFont("Microsoft YaHei UI", 9f, FontStyle.Regular);
+
+            _miCollapse = new ToolStripMenuItem("收起", null, delegate { ApplyCollapsed(!_collapsed, true); });
+            _miRefresh = new ToolStripMenuItem("立即刷新出口 IP", null, delegate { _mon.RequestProbe(); });
+            _miThrough = new ToolStripMenuItem("鼠标穿透（点不到窗口）", null, delegate
+            {
+                SetClickThrough(!_clickThrough);
+            });
+            _miTop = new ToolStripMenuItem("始终置顶", null, delegate { TopMost = !TopMost; _miTop.Checked = TopMost; });
+            _miTop.Checked = true;
+
+            ToolStripMenuItem miCfg = new ToolStripMenuItem("打开 config.txt", null, delegate
+            {
+                try { Process.Start("notepad.exe", "\"" + Path.Combine(_dir, "config.txt") + "\""); } catch { }
+            });
+            ToolStripMenuItem miDir = new ToolStripMenuItem("打开所在文件夹", null, delegate
+            {
+                try { Process.Start("explorer.exe", "\"" + _dir + "\""); } catch { }
+            });
+            ToolStripMenuItem miExit = new ToolStripMenuItem("退出", null, delegate { Close(); });
+
+            _menu.Items.Add(_miCollapse);
+            _menu.Items.Add(_miRefresh);
+            _menu.Items.Add(new ToolStripSeparator());
+            _menu.Items.Add(_miTop);
+            _menu.Items.Add(_miThrough);
+            _menu.Items.Add(new ToolStripSeparator());
+            _menu.Items.Add(miCfg);
+            _menu.Items.Add(miDir);
+            _menu.Items.Add(new ToolStripSeparator());
+            _menu.Items.Add(miExit);
+        }
+
+        private void SetClickThrough(bool on)
+        {
+            _clickThrough = on;
+            int ex = GetWindowLong(Handle, GWL_EXSTYLE);
+            if (on) ex |= WS_EX_TRANSPARENT | WS_EX_LAYERED;
+            else ex &= ~WS_EX_TRANSPARENT;
+            SetWindowLong(Handle, GWL_EXSTYLE, ex);
+            if (_miThrough != null) _miThrough.Checked = on;
+        }
+
+        private void UpdateTrayText()
+        {
+            Snapshot s = _mon.Current;
+            Color dot;
+            string badge;
+            Resolve(s, out dot, out badge);
+            if (dot != _lastIconColor)
+            {
+                _lastIconColor = dot;
+                Icon old = _tray.Icon;
+                _tray.Icon = MakeIcon(dot);
+                if (old != null) old.Dispose();
+            }
+            string text = TooltipText(s);
+            _tray.Text = text;
+
+            // 状态文字或出口信息变化时记一行日志，便于日后排查
+            string sig = Verdict(s) + "|" + (s.ExitOk ? s.ExitCountry + s.ExitIp : "?");
+            if (sig != _lastStatusLine)
+            {
+                _lastStatusLine = sig;
+                Dbg.Write("tip(" + text.Length + "): " + text);
+            }
+        }
+
+        // 判定结论（托盘 tooltip 主文案）——和圆点颜色一一对应
+        private string Verdict(Snapshot s)
+        {
+            return Judge.Verdict(s, _cfg.ExpectedCountry);
+        }
+
+
+
+        // 托盘 tooltip：Windows 限制 63 字符，按 状态 > 节点+速率 > 出口IP 的优先级拼装
+        private string TooltipText(Snapshot s)
+        {
+            string head = Verdict(s);
+            if (!s.ApiOk) return head;
+            if (s.SysProxyOn && (head == "TUN正常" || head == "TUN路由缺失")) head += "·系统代理开";
+
+            string body = NodeLabel(s) + " ↓" + FmtShort(s.DownRate) + " ↑" + FmtShort(s.UpRate);
+            string exit = (s.ExitOk && s.ExitIp.Length > 0) ? s.ExitCountry + " " + s.ExitIp : "";
+
+            string t = head;
+            if ((t + " | " + body).Length <= 63) t += " | " + body;
+            if (exit.Length > 0 && (t + " | " + exit).Length <= 63) t += " | " + exit;
+            if (t.Length > 63) t = t.Substring(0, 63);
+            return t;
+        }
+
+        // ---------------- 状态判定
+        private void Resolve(Snapshot s, out Color dot, out string badge)
+        {
+            bool tunOn = s.TunEnabled && s.TunRoute;
+            bool tunHalf = s.TunEnabled && !s.TunRoute;
+            bool sysOn = s.SysProxyOn;
+            bool proxyOn = tunOn || sysOn;
+            string exp = _cfg.ExpectedCountry == null ? "" : _cfg.ExpectedCountry.Trim();
+
+            if (!s.ApiOk) { dot = C_RED; badge = "内核不可达"; return; }
+            if (s.ExitTime != DateTime.MinValue && !s.ExitOk) { dot = C_RED; badge = "出口探测失败"; return; }
+            if (tunHalf) { dot = C_YELLOW; badge = "TUN 路由缺失"; return; }
+            if (proxyOn && exp.Length > 0 && s.ExitOk && s.ExitCountry.Length > 0 && s.ExitCountry != exp)
+            {
+                dot = C_YELLOW;
+                badge = "出口 " + s.ExitCountry + " 非 " + exp;
+                return;
+            }
+            if (proxyOn) { dot = C_GREEN; badge = tunOn ? "TUN" : "系统代理"; return; }
+            dot = C_GRAY; badge = "直连";
+        }
+
+        private static string NodeLabel(Snapshot s)
+        {
+            string node = s.ChainNode.Length > 0 ? s.ChainNode : s.SelectorNode;
+            if (node.Length == 0) return "—";
+            if (s.ChainNode.Length > 0 && s.SelectorNode.Length > 0 && s.ChainNode != s.SelectorNode)
+                return node + "*";
+            return node;
+        }
+
+        // ---------------- 格式化
+        private static string FmtRate(double bps)
+        {
+            if (bps < 0) bps = 0;
+            if (bps >= 1048576) return string.Format(CultureInfo.InvariantCulture, "{0:0.00} MB/s", bps / 1048576.0);
+            if (bps >= 1024) return string.Format(CultureInfo.InvariantCulture, "{0:0} KB/s", bps / 1024.0);
+            return string.Format(CultureInfo.InvariantCulture, "{0:0} B/s", bps);
+        }
+
+        private static string FmtShort(double bps)
+        {
+            if (bps < 0) bps = 0;
+            if (bps >= 1048576) return string.Format(CultureInfo.InvariantCulture, "{0:0.0}M", bps / 1048576.0);
+            if (bps >= 1024) return string.Format(CultureInfo.InvariantCulture, "{0:0}K", bps / 1024.0);
+            return string.Format(CultureInfo.InvariantCulture, "{0:0}B", bps);
+        }
+
+        private static string AgeText(DateTime t)
+        {
+            if (t == DateTime.MinValue) return "";
+            double sec = (DateTime.UtcNow - t).TotalSeconds;
+            if (sec < 60) return string.Format(CultureInfo.InvariantCulture, "{0:0}s", sec);
+            if (sec < 3600) return string.Format(CultureInfo.InvariantCulture, "{0:0}m", sec / 60);
+            return string.Format(CultureInfo.InvariantCulture, "{0:0}h", sec / 3600);
+        }
+
+        // ---------------- 刷新
+        private void UiTick()
+        {
+            int v = _mon.Version;
+            if (v != _lastVersion)
+            {
+                _lastVersion = v;
+                Invalidate();
+            }
+        }
+
+        // ---------------- 绘制
+        private static void DrawT(Graphics g, string s, Font f, Color c, Rectangle r, StringAlignment align)
+        {
+            TextFormatFlags flags = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine
+                | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter;
+            if (align == StringAlignment.Far) flags |= TextFormatFlags.Right;
+            else if (align == StringAlignment.Center) flags |= TextFormatFlags.HorizontalCenter;
+            TextRenderer.DrawText(g, s, f, r, c, flags);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+            Snapshot s = _mon.Current;
+            Color dot;
+            string badge;
+            Resolve(s, out dot, out badge);
+
+            using (SolidBrush bg = new SolidBrush(C_BG)) g.FillRectangle(bg, ClientRectangle);
+
+            // 顶部一条极细的状态色线
+            using (SolidBrush b = new SolidBrush(Color.FromArgb(150, dot.R, dot.G, dot.B)))
+                g.FillRectangle(b, 0, 0, Width, 1);
+
+            if (_collapsed) { PaintCollapsed(g, s, dot); return; }
+
+            // 圆点
+            using (SolidBrush b = new SolidBrush(dot))
+                g.FillEllipse(b, 12, 13, 8, 8);
+
+            // 第一行：节点 + TUN / SYS 徽标
+            DrawT(g, NodeLabel(s), _fNode, C_TEXT, new Rectangle(26, 6, 176, 22), StringAlignment.Near);
+            DrawT(g, "TUN", _fBadge, s.TunEnabled ? (s.TunRoute ? C_GREEN : C_YELLOW) : C_FAINT,
+                new Rectangle(206, 6, 34, 22), StringAlignment.Far);
+            DrawT(g, "SYS", _fBadge, s.SysProxyOn ? C_GREEN : C_FAINT,
+                new Rectangle(246, 6, 42, 22), StringAlignment.Far);
+
+            // 第二行：速率 + 连接数
+            string down = "↓ " + FmtRate(s.DownRate);
+            string up = "↑ " + FmtRate(s.UpRate);
+            DrawT(g, down, _fRate, s.ApiOk ? C_GREEN : C_FAINT, new Rectangle(12, 28, 120, 20), StringAlignment.Near);
+            DrawT(g, up, _fRate, s.ApiOk ? Color.FromArgb(255, 96, 165, 250) : C_FAINT,
+                new Rectangle(132, 28, 118, 20), StringAlignment.Near);
+            DrawT(g, "c " + s.Conns.ToString(CultureInfo.InvariantCulture), _fTiny, C_DIM,
+                new Rectangle(250, 28, 38, 20), StringAlignment.Far);
+
+            // 第三行：出口 IP
+            Color exitColor = C_DIM;
+            string exitText;
+            if (!s.ApiOk)
+            {
+                exitText = s.ApiError.Length > 0 ? s.ApiError : "内核不可达";
+                exitColor = C_RED;
+            }
+            else if (s.ExitTime == DateTime.MinValue)
+            {
+                exitText = "出口探测中…";
+            }
+            else if (!s.ExitOk)
+            {
+                exitText = "出口探测失败" + (s.ExitError.Length > 0 ? " · " + s.ExitError : "");
+                exitColor = C_RED;
+            }
+            else
+            {
+                StringBuilder sb = new StringBuilder();
+                sb.Append(s.ExitCountry);
+                if (s.ExitCountry.Length > 0) sb.Append(" · ");
+                sb.Append(s.ExitIp);
+                if (s.ExitCity.Length > 0) sb.Append(" · ").Append(s.ExitCity);
+                exitText = sb.ToString();
+                if (_cfg.ExpectedCountry.Length > 0 && s.ExitCountry.Length > 0
+                    && s.ExitCountry != _cfg.ExpectedCountry) exitColor = C_YELLOW;
+                else exitColor = C_TEXT;
+            }
+            DrawT(g, exitText, _fSmall, exitColor, new Rectangle(12, 50, 244, 20), StringAlignment.Near);
+            DrawT(g, AgeText(s.ExitTime), _fTiny, C_FAINT, new Rectangle(258, 50, 30, 20), StringAlignment.Far);
+
+            // 第四行：系统代理 + TUN 路由
+            Color sysColor = s.SysProxyOn ? C_GREEN : C_FAINT;
+            string sysText;
+            if (s.SysProxyOn)
+                sysText = "系统代理 " + (s.SysProxyServer.Length > 0 ? s.SysProxyServer : "已开");
+            else
+                sysText = "系统代理 关闭";
+            DrawT(g, sysText, _fTiny, sysColor, new Rectangle(12, 72, 170, 20), StringAlignment.Near);
+
+            DrawT(g, Verdict(s), _fTiny, dot, new Rectangle(170, 72, 118, 20), StringAlignment.Far);
+        }
+
+        private void PaintCollapsed(Graphics g, Snapshot s, Color dot)
+        {
+            using (SolidBrush b = new SolidBrush(dot)) g.FillEllipse(b, 12, 9, 8, 8);
+
+            string node = NodeLabel(s);
+            int dash = node.LastIndexOf('-');
+            if (dash >= 0 && dash + 2 <= node.Length) node = node.Substring(dash + 1);
+            if (node.Length > 12) node = node.Substring(0, 12);
+            DrawT(g, node, _fTiny, C_TEXT, new Rectangle(26, 3, 86, 20), StringAlignment.Near);
+
+            string rate = "↓" + FmtShort(s.DownRate) + " ↑" + FmtShort(s.UpRate);
+            DrawT(g, rate, _fBadge, s.ApiOk ? C_GREEN : C_FAINT, new Rectangle(112, 3, 108, 20), StringAlignment.Near);
+
+            string tag;
+            Color tagColor;
+            if (!s.ApiOk) { tag = "×"; tagColor = C_RED; }
+            else if (s.TunEnabled && s.TunRoute) { tag = "TUN"; tagColor = C_GREEN; }
+            else if (s.SysProxyOn) { tag = "SYS"; tagColor = C_GREEN; }
+            else { tag = "直连"; tagColor = C_GRAY; }
+            if (s.ExitOk && s.ExitCountry.Length > 0 && _cfg.ExpectedCountry.Length > 0
+                && s.ExitCountry != _cfg.ExpectedCountry) tagColor = C_YELLOW;
+            DrawT(g, tag, _fBadge, tagColor, new Rectangle(222, 3, 66, 20), StringAlignment.Far);
+        }
+
+        // ---------------- 交互
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button == MouseButtons.Left)
+            {
+                _dragging = true;
+                _dragOffset = new Point(e.X, e.Y);
+            }
+            else if (e.Button == MouseButtons.Right)
+            {
+                _menu.Show(this, e.Location);
+            }
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (_dragging)
+            {
+                Point p = PointToScreen(new Point(e.X, e.Y));
+                Location = new Point(p.X - _dragOffset.X, p.Y - _dragOffset.Y);
+            }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (_dragging)
+            {
+                _dragging = false;
+                SaveLayout();
+            }
+        }
+
+        protected override void OnDoubleClick(EventArgs e)
+        {
+            base.OnDoubleClick(e);
+            ApplyCollapsed(!_collapsed, true);
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            SaveLayout();
+            try { _ui.Stop(); _iconPulse.Stop(); } catch { }
+            try { if (_tray != null) { _tray.Visible = false; _tray.Dispose(); } } catch { }
+            try { _mon.Dispose(); } catch { }
+            try
+            {
+                if (_fNode != null) _fNode.Dispose();
+                if (_fBadge != null) _fBadge.Dispose();
+                if (_fRate != null) _fRate.Dispose();
+                if (_fSmall != null) _fSmall.Dispose();
+                if (_fTiny != null) _fTiny.Dispose();
+            }
+            catch { }
+            base.OnFormClosing(e);
+        }
+    }
+
+    // ---------------------------------------------------------------- 入口
+    internal static class Program
+    {
+        [STAThread]
+        private static void Main()
+        {
+            bool created;
+            using (Mutex mtx = new Mutex(true, "ProxyHud.SingleInstance.v1", out created))
+            {
+                if (!created)
+                {
+                    MessageBox.Show("ProxyHud 已经在运行了，看右下角系统托盘。", "ProxyHud",
+                        MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
+
+                try { ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12; }
+                catch { }
+
+                string dir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
+                Dbg.Path = Path.Combine(dir, "hud.log");
+                Config cfg = Config.Load(Path.Combine(dir, "config.txt"));
+                Dbg.Write("start dir=" + dir + " pipe=" + (cfg.PipeName.Length > 0 ? cfg.PipeName : "(auto)"));
+
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+
+                Monitor mon = new Monitor(cfg);
+                mon.Start();
+
+                using (HudForm form = new HudForm(cfg, mon, dir))
+                {
+                    Application.Run(form);
+                }
+
+                try { mon.Dispose(); } catch { }
+            }
+        }
+    }
+}

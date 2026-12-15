@@ -1,0 +1,4 @@
+# 程序运行时的本机文件，不入库
+config.txt
+layout.ini
+hud.log
