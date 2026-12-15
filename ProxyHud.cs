@@ -797,7 +797,28 @@ namespace ProxyHud
             if (sysOn) return "系统代理正常";
             return "直连";
         }
-    }
+        public static bool IsRealProxy(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            return name != "DIRECT" && name != "REJECT" && name != "REJECT-DROP" && name != "PASS";
+        }
+
+        // 显示的节点名：以"你选中的节点"为准；
+        // 只有当实际承载流量的链路是"另一个真实代理"时才加 * 提示。
+        // DIRECT（国内直连规则）不应该覆盖节点名。
+        public static string NodeLabel(Snapshot s)
+        {
+            string sel = s.SelectorNode == null ? "" : s.SelectorNode;
+            string chain = s.ChainNode == null ? "" : s.ChainNode;
+
+            if (sel.Length > 0)
+            {
+                if (IsRealProxy(chain) && chain != sel) return chain + "*";
+                return sel;
+            }
+            if (chain.Length > 0) return chain;
+            return "—";
+        }    }
     // ---------------------------------------------------------------- 悬浮窗
     internal sealed class HudForm : Form
     {
@@ -1147,11 +1168,7 @@ namespace ProxyHud
 
         private static string NodeLabel(Snapshot s)
         {
-            string node = s.ChainNode.Length > 0 ? s.ChainNode : s.SelectorNode;
-            if (node.Length == 0) return "—";
-            if (s.ChainNode.Length > 0 && s.SelectorNode.Length > 0 && s.ChainNode != s.SelectorNode)
-                return node + "*";
-            return node;
+            return Judge.NodeLabel(s);
         }
 
         // ---------------- 格式化
