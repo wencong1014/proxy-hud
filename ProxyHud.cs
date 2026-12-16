@@ -350,6 +350,7 @@ namespace ProxyHud
         public int Conns;
         public string ChainNode = "";
         public string SelectorNode = "";
+        public string Mode = "";              // mihomo 实际生效的模式：rule / global / direct
         public bool TunEnabled;
         public int MixedPort;
         public bool SysProxyOn;
@@ -367,7 +368,7 @@ namespace ProxyHud
             Snapshot s = new Snapshot();
             s.ApiOk = ApiOk; s.ApiError = ApiError;
             s.DownRate = DownRate; s.UpRate = UpRate; s.Conns = Conns;
-            s.ChainNode = ChainNode; s.SelectorNode = SelectorNode;
+            s.ChainNode = ChainNode; s.SelectorNode = SelectorNode; s.Mode = Mode;
             s.TunEnabled = TunEnabled; s.MixedPort = MixedPort;
             s.SysProxyOn = SysProxyOn; s.SysProxyServer = SysProxyServer;
             s.TunRoute = TunRoute;
@@ -502,22 +503,31 @@ namespace ProxyHud
                         string cfgBody = _api.Get("/configs", 1500, 2000);
                         bool tun = false;
                         int port = 0;
-                        ParseConfigs(cfgBody, out tun, out port);
+                        string mode = "";
+                        ParseConfigs(cfgBody, out tun, out port, out mode);
 
                         string sel = "";
-                        try { sel = ParseSelector(_api.Get("/proxies", 1500, 3000)); }
+                        try { sel = ParseSelector(_api.Get("/proxies", 1500, 3000), mode); }
                         catch { }
 
-                        bool selChanged = false;
+                        bool selChanged = false, modeChanged = false;
                         lock (_lock)
                         {
                             _snap.TunEnabled = tun;
                             _snap.MixedPort = port;
+                            if (mode.Length > 0 && mode != _snap.Mode)
+                            {
+                                _snap.Mode = mode;
+                                modeChanged = true;
+                            }
                             if (sel.Length > 0 && sel != _snap.SelectorNode)
                             {
                                 _snap.SelectorNode = sel;
                                 selChanged = true;
-                                // 切换节点后旧的出口数据立刻失效，等新探测结果
+                            }
+                            if (selChanged || modeChanged)
+                            {
+                                // 模式或节点变化后旧的出口数据立刻失效，等新探测结果
                                 _snap.ExitIp = "";
                                 _snap.ExitCountry = "";
                                 _snap.ExitCity = "";
@@ -526,11 +536,11 @@ namespace ProxyHud
                             }
                             _version++;
                         }
-                        if (selChanged)
+                        if (selChanged || modeChanged)
                         {
                             lock (_lock) { _forceProbe = true; }
                             _probeWake.Set();
-                            Dbg.Write("selector changed -> " + sel);
+                            Dbg.Write("state changed -> mode=" + mode + " selector=" + sel);
                         }
                     }
                     catch (Exception ex2) { Dbg.Write("slow: " + ex2.GetType().FullName + " / " + ex2.Message); }
@@ -663,7 +673,7 @@ namespace ProxyHud
             chain = best;
         }
 
-        private static void ParseConfigs(string json, out bool tun, out int port)
+        private static void ParseConfigs(string json, out bool tun, out int port, out string mode)
         {
             tun = false;
             port = 0;
@@ -678,9 +688,18 @@ namespace ProxyHud
                 }
             }
             port = (int)FindLong(json, "\"mixed-port\":", 0, json.Length);
+            mode = NormalizeMode(JsonStr(json, "mode"));
         }
 
-        private string ParseSelector(string json)
+        private static string NormalizeMode(string s)
+        {
+            if (s == null) return "";
+            s = s.Trim().ToLowerInvariant();
+            if (s == "rule" || s == "global" || s == "direct") return s;
+            return "";
+        }
+
+        private string ParseSelector(string json, string mode)
         {
             try
             {
@@ -690,6 +709,22 @@ namespace ProxyHud
                 if (!root.TryGetValue("proxies", out po)) return "";
                 Dictionary<string, object> proxies = po as Dictionary<string, object>;
                 if (proxies == null) return "";
+
+                // 全局模式下真正生效的是 GLOBAL 组的选择，不是“节点选择”。
+                if (mode == "global")
+                {
+                    object go;
+                    if (proxies.TryGetValue("GLOBAL", out go))
+                    {
+                        Dictionary<string, object> global = go as Dictionary<string, object>;
+                        object gn;
+                        if (global != null && global.TryGetValue("now", out gn) && gn != null)
+                        {
+                            string now = gn.ToString();
+                            if (now.Length > 0) return now;
+                        }
+                    }
+                }
 
                 string best = "";
                 int bestScore = int.MinValue;
@@ -807,18 +842,30 @@ namespace ProxyHud
             bool sysOn = s.SysProxyOn;
             bool proxyOn = tunOn || sysOn;
             string exp = expectedCountry == null ? "" : expectedCountry.Trim();
+            bool modeDirect = s.Mode == "direct";
 
             string sel = s.SelectorNode == null ? "" : s.SelectorNode;
             bool selDirect = sel == "DIRECT" || sel == "REJECT" || sel == "REJECT-DROP";
 
             if (s.ExitTime != DateTime.MinValue && !s.ExitOk) return "出口异常";
-            if (selDirect) return "直连";
+            // 直连模式是内核级旁路：即使 TUN / 系统代理开着，流量也不走代理。
+            if (modeDirect) return "直连模式";
+            if (selDirect) return "未走代理";
             if (tunHalf) return "TUN路由缺失";
             if (proxyOn && exp.Length > 0 && s.ExitOk && s.ExitCountry.Length > 0 && s.ExitCountry != exp)
                 return "出口不符(" + s.ExitCountry + ")";
             if (tunOn) return "TUN正常";
             if (sysOn) return "系统代理正常";
-            return "直连";
+            return "未走代理";
+        }
+
+        // 内核真实模式的中文短名（只用于中性的模式徽标）
+        public static string ModeLabel(string mode)
+        {
+            if (mode == "rule") return "规则";
+            if (mode == "global") return "全局";
+            if (mode == "direct") return "直连";
+            return "";
         }
 
         // 收起态用的短标签
@@ -827,7 +874,7 @@ namespace ProxyHud
             string v = Verdict(s, expectedCountry);
             if (v == "TUN正常") return "TUN";
             if (v == "系统代理正常") return "SYS";
-            if (v == "直连") return "直连";
+            if (v == "直连模式" || v == "未走代理") return "直连";
             if (v.StartsWith("出口不符", StringComparison.Ordinal)) return "不符";
             if (v == "TUN路由缺失") return "缺路由";
             if (v == "出口异常") return "异常";
@@ -848,6 +895,7 @@ namespace ProxyHud
             string sel = s.SelectorNode == null ? "" : s.SelectorNode;
             string chain = s.ChainNode == null ? "" : s.ChainNode;
 
+            if (s.ApiOk && s.Mode == "direct") return "DIRECT";
             if (sel.Length > 0)
             {
                 if (IsRealProxy(chain) && chain != sel) return chain + "*";
@@ -862,11 +910,16 @@ namespace ProxyHud
         private const int EXPANDED_H = 106;
         private const int COLLAPSED_H = 26;
         private const int W = 300;
+        private const int EDGE_MARGIN = 8;
+        private const int DRAG_THRESHOLD = 3;
 
         private const int GWL_EXSTYLE = -20;
         private const int WS_EX_TRANSPARENT = 0x00000020;
         private const int WS_EX_LAYERED = 0x00080000;
         private const int WS_EX_TOOLWINDOW = 0x00000080;
+        private const int WM_SETTINGCHANGE = 0x001A;
+        private const int WM_DISPLAYCHANGE = 0x007E;
+        private const int WM_DPICHANGED = 0x02E0;
 
         [DllImport("user32.dll")]
         private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
@@ -874,13 +927,6 @@ namespace ProxyHud
         private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int nValue);
         [DllImport("user32.dll")]
         private static extern bool DestroyIcon(IntPtr hIcon);
-        [DllImport("user32.dll")]
-        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
-
-        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
-        private const uint SWP_NOSIZE = 0x0001;
-        private const uint SWP_NOMOVE = 0x0002;
-        private const uint SWP_NOACTIVATE = 0x0010;
 
         private static readonly Color C_BG = Color.FromArgb(255, 20, 22, 26);
         private static readonly Color C_TEXT = Color.FromArgb(255, 229, 231, 235);
@@ -890,26 +936,31 @@ namespace ProxyHud
         private static readonly Color C_YELLOW = Color.FromArgb(255, 250, 204, 21);
         private static readonly Color C_RED = Color.FromArgb(255, 239, 68, 68);
         private static readonly Color C_GRAY = Color.FromArgb(255, 156, 163, 175);
+        private static readonly Color C_MODE_BG = Color.FromArgb(255, 43, 50, 64);
+        private static readonly Color C_MODE_TEXT = Color.FromArgb(255, 176, 186, 204);
 
         private readonly Config _cfg;
         private readonly Monitor _mon;
         private readonly string _dir;
         private NotifyIcon _tray;
         private ContextMenuStrip _menu;
-        private ToolStripMenuItem _miCollapse, _miThrough, _miTop, _miRefresh;
+        private ToolStripMenuItem _miCollapse, _miThrough, _miTop, _miRefresh, _miDock;
         private readonly System.Windows.Forms.Timer _ui;
         private readonly System.Windows.Forms.Timer _iconPulse;
 
         private bool _collapsed;
+        private bool _docked;
         private bool _dragging;
+        private bool _dragMoved;
         private Point _dragOffset;
+        private Point _dragStartScreen;
+        private bool _boundsPending;
         private int _lastVersion = -1;
         private Color _lastIconColor = Color.Empty;
         private bool _clickThrough;
-        private int _topTick;
         private string _lastStatusLine = "";
 
-        private Font _fNode, _fBadge, _fRate, _fSmall, _fTiny;
+        private Font _fNode, _fBadge, _fMode, _fRate, _fSmall, _fTiny;
 
         public HudForm(Config cfg, Monitor mon, string dir)
         {
@@ -930,12 +981,14 @@ namespace ProxyHud
 
             _fNode = MakeFont("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
             _fBadge = MakeFont("Consolas", 8f, FontStyle.Bold);
+            _fMode = MakeFont("Microsoft YaHei UI", 8f, FontStyle.Bold);
             _fRate = MakeFont("Consolas", 10f, FontStyle.Bold);
             _fSmall = MakeFont("Microsoft YaHei UI", 8.5f, FontStyle.Regular);
             _fTiny = MakeFont("Microsoft YaHei UI", 8f, FontStyle.Regular);
 
             LoadLayout();
             ApplyCollapsed(_collapsed, false);
+            SaveLayout();
             BuildMenu();
             BuildTray();
 
@@ -990,13 +1043,14 @@ namespace ProxyHud
                         if (k == "x") loc.X = int.Parse(v, CultureInfo.InvariantCulture);
                         else if (k == "y") loc.Y = int.Parse(v, CultureInfo.InvariantCulture);
                         else if (k == "collapsed") _collapsed = (v == "1");
+                        else if (k == "dock") _docked = (v.ToLowerInvariant() == "bottom-right");
                     }
                 }
                 catch { loc = def; }
             }
             bool visible = false;
             foreach (Screen sc in Screen.AllScreens)
-                if (sc.Bounds.IntersectsWith(new Rectangle(loc, new Size(80, 24)))) visible = true;
+                if (sc.WorkingArea.IntersectsWith(new Rectangle(loc, new Size(80, 24)))) visible = true;
             if (!visible) loc = def;
             Location = loc;
         }
@@ -1009,9 +1063,75 @@ namespace ProxyHud
                 sb.AppendLine("x=" + Location.X.ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("y=" + Location.Y.ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("collapsed=" + (_collapsed ? "1" : "0"));
+                sb.AppendLine("dock=" + (_docked ? "bottom-right" : ""));
                 File.WriteAllText(Path.Combine(_dir, "layout.ini"), sb.ToString(), new UTF8Encoding(false));
             }
             catch { }
+        }
+
+        // ---------------- 工作区边界与停靠
+        // 窗口只能停在每个显示器的工作区（任务栏之外）里，并留一点缝。
+        private Point ClampPoint(Point p, Rectangle wa)
+        {
+            int x = Math.Max(wa.Left + EDGE_MARGIN, Math.Min(p.X, wa.Right - Width - EDGE_MARGIN));
+            int y = Math.Max(wa.Top + EDGE_MARGIN, Math.Min(p.Y, wa.Bottom - Height - EDGE_MARGIN));
+            return new Point(x, y);
+        }
+
+        private void ConstrainToWorkArea()
+        {
+            ConstrainToWorkArea(null);
+        }
+
+        private void ConstrainToWorkArea(Screen screen)
+        {
+            if (IsDisposed) return;
+            if (screen == null) screen = Screen.FromRectangle(Bounds);
+            Rectangle wa = screen.WorkingArea;
+            if (_docked)
+            {
+                // 停靠状态：始终贴在工作区右下角；展开/收起时底边不动，向上长。
+                Location = new Point(wa.Right - Width - EDGE_MARGIN, wa.Bottom - Height - EDGE_MARGIN);
+            }
+            else
+            {
+                Location = ClampPoint(Location, wa);
+            }
+        }
+
+        private void SetDocked(bool on, bool save)
+        {
+            _docked = on;
+            if (_miDock != null) _miDock.Checked = on;
+            ConstrainToWorkArea();
+            Invalidate();
+            if (save) SaveLayout();
+        }
+
+        // 任务栏位置/大小、分辨率、DPI 变化后重新贴边或钳制。
+        protected override void WndProc(ref Message m)
+        {
+            base.WndProc(ref m);
+            if (m.Msg == WM_SETTINGCHANGE || m.Msg == WM_DISPLAYCHANGE || m.Msg == WM_DPICHANGED)
+                ScheduleConstrain();
+        }
+
+        private void ScheduleConstrain()
+        {
+            if (_boundsPending || IsDisposed || !IsHandleCreated) return;
+            _boundsPending = true;
+            try
+            {
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    _boundsPending = false;
+                    if (IsDisposed) return;
+                    int oldX = Left, oldY = Top;
+                    ConstrainToWorkArea();
+                    if (Left != oldX || Top != oldY) SaveLayout();
+                });
+            }
+            catch { _boundsPending = false; }
         }
 
         // ---------------- 圆角
@@ -1040,6 +1160,8 @@ namespace ProxyHud
 
         private void ApplyCollapsed(bool collapsed, bool save)
         {
+            // 先记住还在哪块屏，再改高度；避免上下叠放的显示器在变高后被误判到下一块屏。
+            Screen screenBefore = Screen.FromRectangle(Bounds);
             _collapsed = collapsed;
             int targetH = collapsed ? COLLAPSED_H : EXPANDED_H;
             if (Height != targetH)
@@ -1047,11 +1169,9 @@ namespace ProxyHud
                 int top = Top;
                 Height = targetH;
                 Top = top;
-                // 展开后若超出屏幕底部，向上推回可见区域
-                Rectangle wa = Screen.FromControl(this).Bounds;
-                if (Bottom > wa.Bottom) Top = wa.Bottom - Height;
-                if (Top < wa.Top) Top = wa.Top;
             }
+            // 展开态过高时向上推回工作区；停靠时由这里保持底边。
+            ConstrainToWorkArea(screenBefore);
             UpdateShape();
             Invalidate();
             if (_miCollapse != null) _miCollapse.Text = _collapsed ? "展开" : "收起";
@@ -1106,6 +1226,11 @@ namespace ProxyHud
             });
             _miTop = new ToolStripMenuItem("始终置顶", null, delegate { TopMost = !TopMost; _miTop.Checked = TopMost; });
             _miTop.Checked = true;
+            _miDock = new ToolStripMenuItem("停靠到任务栏上方", null, delegate
+            {
+                SetDocked(!_docked, true);
+            });
+            _miDock.Checked = _docked;
 
             ToolStripMenuItem miCfg = new ToolStripMenuItem("打开 config.txt", null, delegate
             {
@@ -1121,6 +1246,7 @@ namespace ProxyHud
             _menu.Items.Add(_miRefresh);
             _menu.Items.Add(new ToolStripSeparator());
             _menu.Items.Add(_miTop);
+            _menu.Items.Add(_miDock);
             _menu.Items.Add(_miThrough);
             _menu.Items.Add(new ToolStripSeparator());
             _menu.Items.Add(miCfg);
@@ -1175,9 +1301,12 @@ namespace ProxyHud
         // 托盘 tooltip：Windows 限制 63 字符，按 状态 > 节点+速率 > 出口IP 的优先级拼装
         private string TooltipText(Snapshot s)
         {
-            string head = Verdict(s);
-            if (!s.ApiOk) return head;
-            if (s.SysProxyOn && (head == "TUN正常" || head == "TUN路由缺失")) head += "·系统代理开";
+            string v = Verdict(s);
+            if (!s.ApiOk) return v;
+            string mode = Judge.ModeLabel(s.Mode);
+            string head = v;
+            if (mode.Length > 0 && v != "直连模式") head = mode + "·" + v;
+            if (s.SysProxyOn && (v == "TUN正常" || v == "TUN路由缺失")) head += "·系统代理开";
 
             string body = NodeLabel(s) + " ↓" + FmtShort(s.DownRate) + " ↑" + FmtShort(s.UpRate);
             string exit = (s.ExitOk && s.ExitIp.Length > 0) ? s.ExitCountry + " " + s.ExitIp : "";
@@ -1195,7 +1324,7 @@ namespace ProxyHud
             string v = Verdict(s);
             badge = v;
             if (v == "TUN正常" || v == "系统代理正常") dot = C_GREEN;
-            else if (v == "直连") dot = C_GRAY;
+            else if (v == "直连模式" || v == "未走代理") dot = C_GRAY;
             else if (v.StartsWith("出口不符", StringComparison.Ordinal) || v == "TUN路由缺失") dot = C_YELLOW;
             else dot = C_RED;
         }
@@ -1240,22 +1369,6 @@ namespace ProxyHud
                 _lastVersion = v;
                 Invalidate();
             }
-            // 每 500ms 重新声明一次置顶：任务栏也是 topmost 窗口，
-            // 它被激活时会把本窗口压到下面（拖到任务栏区域后会"消失"）
-            _topTick++;
-            if (_topTick >= 2) { _topTick = 0; ReassertTopMost(); }
-        }
-
-        private void ReassertTopMost()
-        {
-            if (!TopMost) return;
-            if (_dragging) return;
-            if (_menu != null && _menu.Visible) return;
-            try
-            {
-                SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            }
-            catch { }
         }
 
         // ---------------- 绘制
@@ -1291,8 +1404,17 @@ namespace ProxyHud
             using (SolidBrush b = new SolidBrush(dot))
                 g.FillEllipse(b, 12, 13, 8, 8);
 
-            // 第一行：节点 + TUN / SYS 徽标
-            DrawT(g, NodeLabel(s), _fNode, C_TEXT, new Rectangle(26, 6, 176, 22), StringAlignment.Near);
+            // 第一行：节点 + 模式 + TUN / SYS 徽标
+            DrawT(g, NodeLabel(s), _fNode, C_TEXT, new Rectangle(26, 6, 132, 22), StringAlignment.Near);
+            string modeText = s.ApiOk ? Judge.ModeLabel(s.Mode) : "";
+            if (modeText.Length > 0)
+            {
+                Rectangle pill = new Rectangle(162, 8, 38, 18);
+                using (GraphicsPath gp = RoundRect(pill, 5))
+                using (SolidBrush b = new SolidBrush(C_MODE_BG))
+                    g.FillPath(b, gp);
+                DrawT(g, modeText, _fMode, C_MODE_TEXT, new Rectangle(162, 6, 38, 22), StringAlignment.Center);
+            }
             DrawT(g, "TUN", _fBadge, s.TunEnabled ? (s.TunRoute ? C_GREEN : C_YELLOW) : C_FAINT,
                 new Rectangle(206, 6, 34, 22), StringAlignment.Far);
             DrawT(g, "SYS", _fBadge, s.SysProxyOn ? C_GREEN : C_FAINT,
@@ -1332,7 +1454,7 @@ namespace ProxyHud
                 sb.Append(s.ExitIp);
                 if (s.ExitCity.Length > 0) sb.Append(" · ").Append(s.ExitCity);
                 exitText = sb.ToString();
-                if (_cfg.ExpectedCountry.Length > 0 && s.ExitCountry.Length > 0
+                if (s.Mode != "direct" && _cfg.ExpectedCountry.Length > 0 && s.ExitCountry.Length > 0
                     && s.ExitCountry != _cfg.ExpectedCountry) exitColor = C_YELLOW;
                 else exitColor = C_TEXT;
             }
@@ -1375,7 +1497,9 @@ namespace ProxyHud
             if (e.Button == MouseButtons.Left)
             {
                 _dragging = true;
+                _dragMoved = false;
                 _dragOffset = new Point(e.X, e.Y);
+                _dragStartScreen = PointToScreen(e.Location);
             }
             else if (e.Button == MouseButtons.Right)
             {
@@ -1386,11 +1510,22 @@ namespace ProxyHud
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
-            if (_dragging)
+            if (!_dragging) return;
+            Point p = PointToScreen(new Point(e.X, e.Y));
+            if (!_dragMoved)
             {
-                Point p = PointToScreen(new Point(e.X, e.Y));
-                Location = new Point(p.X - _dragOffset.X, p.Y - _dragOffset.Y);
+                if (Math.Abs(p.X - _dragStartScreen.X) < DRAG_THRESHOLD
+                    && Math.Abs(p.Y - _dragStartScreen.Y) < DRAG_THRESHOLD) return;
+                _dragMoved = true;
+                // 手动拖动 = 离开停靠，之后按自由位置记忆。
+                if (_docked)
+                {
+                    _docked = false;
+                    if (_miDock != null) _miDock.Checked = false;
+                }
             }
+            Point target = new Point(p.X - _dragOffset.X, p.Y - _dragOffset.Y);
+            Location = ClampPoint(target, Screen.FromPoint(p).WorkingArea);
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
@@ -1399,8 +1534,8 @@ namespace ProxyHud
             if (_dragging)
             {
                 _dragging = false;
-                SaveLayout();
-                ReassertTopMost();
+                if (_dragMoved) SaveLayout();
+                _dragMoved = false;
             }
         }
 
@@ -1420,6 +1555,7 @@ namespace ProxyHud
             {
                 if (_fNode != null) _fNode.Dispose();
                 if (_fBadge != null) _fBadge.Dispose();
+                if (_fMode != null) _fMode.Dispose();
                 if (_fRate != null) _fRate.Dispose();
                 if (_fSmall != null) _fSmall.Dispose();
                 if (_fTiny != null) _fTiny.Dispose();
