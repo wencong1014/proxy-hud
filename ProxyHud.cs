@@ -27,6 +27,8 @@ namespace ProxyHud
         public int RateIntervalMs = 1000;
         public int Opacity = 88;
         public bool StartCollapsed = false;
+        public bool AlertPopup = true;
+        public int AlertDelaySeconds = 5;
         public string Secret = "set-your-secret";
         public string PipeName = "";
 
@@ -53,6 +55,8 @@ namespace ProxyHud
                             case "rateintervalms": c.RateIntervalMs = int.Parse(v, CultureInfo.InvariantCulture); break;
                             case "opacity": c.Opacity = int.Parse(v, CultureInfo.InvariantCulture); break;
                             case "startcollapsed": c.StartCollapsed = (v == "1" || v.ToLowerInvariant() == "true"); break;
+                            case "alertpopup": c.AlertPopup = (v == "1" || v.ToLowerInvariant() == "true"); break;
+                            case "alertdelayseconds": c.AlertDelaySeconds = int.Parse(v, CultureInfo.InvariantCulture); break;
                             case "secret": if (v.Length > 0) c.Secret = v; break;
                             case "pipename": c.PipeName = v; break;
                         }
@@ -66,6 +70,8 @@ namespace ProxyHud
             if (c.IpCheckIntervalSeconds < 30) c.IpCheckIntervalSeconds = 30;
             if (c.Opacity < 30) c.Opacity = 30;
             if (c.Opacity > 100) c.Opacity = 100;
+            if (c.AlertDelaySeconds < 1) c.AlertDelaySeconds = 1;
+            if (c.AlertDelaySeconds > 60) c.AlertDelaySeconds = 60;
             return c;
         }
 
@@ -88,6 +94,12 @@ namespace ProxyHud
             sb.AppendLine("");
             sb.AppendLine("# 启动时是否直接收起（true / false）");
             sb.AppendLine("StartCollapsed=" + (StartCollapsed ? "true" : "false"));
+            sb.AppendLine("");
+            sb.AppendLine("# 代理状态异常时是否弹窗警告（true / false）");
+            sb.AppendLine("AlertPopup=" + (AlertPopup ? "true" : "false"));
+            sb.AppendLine("");
+            sb.AppendLine("# 异常持续多少秒后弹窗（1-60），避免瞬时抖动误报");
+            sb.AppendLine("AlertDelaySeconds=" + AlertDelaySeconds.ToString(CultureInfo.InvariantCulture));
             sb.AppendLine("");
             sb.AppendLine("# mihomo 控制接口凭据。一般不用改");
             sb.AppendLine("Secret=" + Secret);
@@ -903,7 +915,269 @@ namespace ProxyHud
             }
             if (chain.Length > 0) return chain;
             return "—";
-        }    }
+        }
+
+        // 哪些判定结论算“异常”，需要弹窗提醒。
+        // 注意：直连模式 / 未走代理 是用户主动选择（模式直连、选择组选 DIRECT）或代理关闭，
+        // 属于灰色中性状态，不算故障，不弹窗。
+        public static bool IsAbnormal(string verdict)
+        {
+            if (string.IsNullOrEmpty(verdict)) return false;
+            if (verdict == "内核未运行" || verdict == "权限不足" || verdict == "出口异常" || verdict == "TUN路由缺失") return true;
+            return verdict.StartsWith("出口不符", StringComparison.Ordinal);
+        }
+
+        // 红色严重异常（内核、权限、出口探测失败）；其余异常为黄色。
+        public static bool IsSevere(string verdict)
+        {
+            return verdict == "内核未运行" || verdict == "权限不足" || verdict == "出口异常";
+        }
+
+        public static string AlertAdvice(string verdict, string expectedCountry)
+        {
+            if (verdict == "内核未运行") return "请检查 Clash Verge 是否在运行，重新打开后会自动恢复。";
+            if (verdict == "权限不足") return "ProxyHud 权限不足，读不到 mihomo 管道。请移到普通目录再运行。";
+            if (verdict == "出口异常") return "出口探测失败，可能断网或节点故障。点「立即刷新」重测。";
+            if (verdict == "TUN路由缺失") return "TUN 开着但路由未接管，流量可能没走代理。请检查 TUN 设置。";
+            if (verdict != null && verdict.StartsWith("出口不符", StringComparison.Ordinal))
+            {
+                string exp = expectedCountry == null ? "" : expectedCountry.Trim();
+                return "实际出口不是期望的 " + (exp.Length > 0 ? exp : "目标国家") + "，请切换回正确的节点或模式。";
+            }
+            return "请检查代理状态。";
+        }
+    }
+
+    // 异常弹窗的防抖 / 去重状态机（可单测）：
+    // 异常必须持续 AlertDelaySeconds 秒才弹一次；同一次异常只弹一次；恢复后才允许下一次。
+    internal sealed class AlertPolicy
+    {
+        private string _pending = "";
+        private string _alerted = "";
+        private DateTime _pendingSince = DateTime.MinValue;
+
+        public void Reset()
+        {
+            _pending = "";
+            _alerted = "";
+            _pendingSince = DateTime.MinValue;
+        }
+
+        public bool Evaluate(string verdict, DateTime nowUtc, int delaySeconds, out string alertVerdict)
+        {
+            alertVerdict = "";
+            if (!Judge.IsAbnormal(verdict))
+            {
+                Reset();
+                return false;
+            }
+            if (_alerted == verdict)
+            {
+                _pending = "";
+                return false;
+            }
+            if (_pending != verdict)
+            {
+                _pending = verdict;
+                _pendingSince = nowUtc;
+            }
+            if ((nowUtc - _pendingSince).TotalSeconds < delaySeconds) return false;
+            _alerted = verdict;
+            _pending = "";
+            alertVerdict = verdict;
+            return true;
+        }
+    }
+
+    // ---------------------------------------------------------------- 异常警告弹窗
+    internal sealed class AlertForm : Form
+    {
+        private const int W = 392;
+        private const int H = 166;
+
+        private static readonly Color C_BG = Color.FromArgb(255, 22, 24, 29);
+        private static readonly Color C_TEXT = Color.FromArgb(255, 235, 237, 240);
+        private static readonly Color C_DIM = Color.FromArgb(255, 160, 168, 180);
+        private static readonly Color C_RED = Color.FromArgb(255, 239, 68, 68);
+        private static readonly Color C_YELLOW = Color.FromArgb(255, 250, 204, 21);
+        private static readonly Color C_GREEN = Color.FromArgb(255, 74, 222, 128);
+
+        private readonly Action _onRetry;
+        private readonly Button _btnRetry, _btnOk;
+        private readonly System.Windows.Forms.Timer _recoverTimer;
+        private Font _fTitle, _fBig, _fInfo, _fAdvice, _fIcon;
+        private Color _accent = C_RED;
+        private string _title = "";
+        private string _verdict = "";
+        private string _info = "";
+        private string _advice = "";
+        private bool _recovered;
+
+        public AlertForm(Action onRetry)
+        {
+            _onRetry = onRetry;
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.Manual;
+            Size = new Size(W, H);
+            BackColor = C_BG;
+            DoubleBuffered = true;
+            AutoScaleMode = AutoScaleMode.None;
+            Text = "ProxyHud 警告";
+
+            _fTitle = MakeFont("Microsoft YaHei UI", 9f, FontStyle.Bold);
+            _fBig = MakeFont("Microsoft YaHei UI", 13f, FontStyle.Bold);
+            _fInfo = MakeFont("Microsoft YaHei UI", 8.5f, FontStyle.Regular);
+            _fAdvice = MakeFont("Microsoft YaHei UI", 8.5f, FontStyle.Regular);
+            _fIcon = MakeFont("Segoe UI", 11f, FontStyle.Bold);
+
+            _btnRetry = MakeButton("立即刷新", 200, 126, 88, 28);
+            _btnRetry.Click += delegate
+            {
+                Hide();
+                if (_onRetry != null) _onRetry();
+            };
+            _btnOk = MakeButton("知道了", 296, 126, 80, 28);
+            _btnOk.Click += delegate { Hide(); };
+            Controls.Add(_btnRetry);
+            Controls.Add(_btnOk);
+
+            _recoverTimer = new System.Windows.Forms.Timer();
+            _recoverTimer.Interval = 2500;
+            _recoverTimer.Tick += delegate { _recoverTimer.Stop(); Hide(); };
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        private static Font MakeFont(string family, float size, FontStyle style)
+        {
+            try { return new Font(family, size, style, GraphicsUnit.Point); }
+            catch { return new Font(FontFamily.GenericSansSerif, size, style, GraphicsUnit.Point); }
+        }
+
+        private static Button MakeButton(string text, int x, int y, int w, int h)
+        {
+            Button b = new Button();
+            b.Text = text;
+            b.SetBounds(x, y, w, h);
+            b.FlatStyle = FlatStyle.Flat;
+            b.BackColor = Color.FromArgb(255, 43, 48, 58);
+            b.ForeColor = C_TEXT;
+            b.FlatAppearance.BorderColor = Color.FromArgb(255, 75, 84, 100);
+            b.FlatAppearance.MouseOverBackColor = Color.FromArgb(255, 56, 63, 76);
+            b.FlatAppearance.MouseDownBackColor = Color.FromArgb(255, 36, 41, 50);
+            b.TabStop = false;
+            b.Cursor = Cursors.Hand;
+            try { b.Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular); } catch { }
+            return b;
+        }
+
+        public void ShowAlert(string verdict, Snapshot s, string expectedCountry)
+        {
+            _recovered = false;
+            _recoverTimer.Stop();
+            _accent = Judge.IsSevere(verdict) ? C_RED : C_YELLOW;
+            _title = "代理状态异常";
+            _verdict = verdict;
+            _advice = Judge.AlertAdvice(verdict, expectedCountry);
+            StringBuilder sb = new StringBuilder();
+            if (s != null)
+            {
+                string node = Judge.NodeLabel(s);
+                if (node.Length > 0 && node != "—") sb.Append("节点 ").Append(node);
+                if (s.ExitOk && s.ExitCountry.Length > 0)
+                {
+                    if (sb.Length > 0) sb.Append("  ·  ");
+                    sb.Append("出口 ").Append(s.ExitCountry);
+                    if (s.ExitIp.Length > 0) sb.Append(" ").Append(s.ExitIp);
+                }
+                else if (!s.ExitOk && verdict == "出口异常")
+                {
+                    if (sb.Length > 0) sb.Append("  ·  ");
+                    sb.Append("出口探测失败");
+                }
+            }
+            _info = sb.ToString();
+            _btnRetry.Visible = true;
+            _btnOk.Text = "知道了";
+            Invalidate();
+        }
+
+        public void ShowRecovered()
+        {
+            if (_recovered) return;
+            _recovered = true;
+            _accent = C_GREEN;
+            _title = "代理状态恢复";
+            _verdict = "已恢复正常";
+            _info = "";
+            _advice = "刚才的异常已解除，无需处理。";
+            _btnRetry.Visible = false;
+            _btnOk.Text = "关闭";
+            _recoverTimer.Stop();
+            _recoverTimer.Start();
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+            using (SolidBrush bg = new SolidBrush(C_BG)) g.FillRectangle(bg, ClientRectangle);
+            using (SolidBrush ab = new SolidBrush(_accent)) g.FillRectangle(ab, 0, 0, Width, 3);
+            using (Pen p = new Pen(Color.FromArgb(150, _accent.R, _accent.G, _accent.B), 1))
+                g.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
+
+            using (SolidBrush b = new SolidBrush(_accent))
+                g.FillEllipse(b, 16, 16, 24, 24);
+            if (_recovered)
+            {
+                using (Pen p = new Pen(C_BG, 2.4f))
+                {
+                    p.StartCap = LineCap.Round;
+                    p.EndCap = LineCap.Round;
+                    p.LineJoin = LineJoin.Round;
+                    g.DrawLines(p, new Point[] { new Point(22, 28), new Point(26, 32), new Point(34, 23) });
+                }
+            }
+            else
+            {
+                TextRenderer.DrawText(g, "!", _fIcon, new Rectangle(16, 16, 24, 24), C_BG,
+                    TextFormatFlags.NoPadding | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            }
+
+            DrawLine(g, _title, _fTitle, _accent, new Rectangle(48, 12, Width - 64, 18));
+            DrawLine(g, _verdict, _fBig, C_TEXT, new Rectangle(48, 30, Width - 64, 26));
+            DrawLine(g, _info, _fInfo, C_DIM, new Rectangle(16, 62, Width - 32, 18));
+            TextRenderer.DrawText(g, _advice, _fAdvice, new Rectangle(16, 82, Width - 32, 38), C_TEXT,
+                TextFormatFlags.NoPadding | TextFormatFlags.WordBreak | TextFormatFlags.Top);
+        }
+
+        private static void DrawLine(Graphics g, string s, Font f, Color c, Rectangle r)
+        {
+            TextRenderer.DrawText(g, s, f, r, c,
+                TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis
+                | TextFormatFlags.VerticalCenter);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                try { if (_recoverTimer != null) _recoverTimer.Dispose(); } catch { }
+                try { if (_fTitle != null) _fTitle.Dispose(); } catch { }
+                try { if (_fBig != null) _fBig.Dispose(); } catch { }
+                try { if (_fInfo != null) _fInfo.Dispose(); } catch { }
+                try { if (_fAdvice != null) _fAdvice.Dispose(); } catch { }
+                try { if (_fIcon != null) _fIcon.Dispose(); } catch { }
+            }
+            base.Dispose(disposing);
+        }
+    }
+
     // ---------------------------------------------------------------- 悬浮窗
     internal sealed class HudForm : Form
     {
@@ -944,7 +1218,7 @@ namespace ProxyHud
         private readonly string _dir;
         private NotifyIcon _tray;
         private ContextMenuStrip _menu;
-        private ToolStripMenuItem _miCollapse, _miThrough, _miTop, _miRefresh, _miDock;
+        private ToolStripMenuItem _miCollapse, _miThrough, _miTop, _miRefresh, _miDock, _miAlert;
         private readonly System.Windows.Forms.Timer _ui;
         private readonly System.Windows.Forms.Timer _iconPulse;
 
@@ -959,6 +1233,8 @@ namespace ProxyHud
         private Color _lastIconColor = Color.Empty;
         private bool _clickThrough;
         private string _lastStatusLine = "";
+        private readonly AlertPolicy _alertPolicy = new AlertPolicy();
+        private AlertForm _alertForm;
 
         private Font _fNode, _fBadge, _fMode, _fRate, _fSmall, _fTiny;
 
@@ -1220,6 +1496,17 @@ namespace ProxyHud
 
             _miCollapse = new ToolStripMenuItem("收起", null, delegate { ApplyCollapsed(!_collapsed, true); });
             _miRefresh = new ToolStripMenuItem("立即刷新出口 IP", null, delegate { _mon.RequestProbe(); });
+            _miAlert = new ToolStripMenuItem("异常时弹窗警告", null, delegate
+            {
+                _cfg.AlertPopup = !_cfg.AlertPopup;
+                _miAlert.Checked = _cfg.AlertPopup;
+                if (!_cfg.AlertPopup)
+                {
+                    _alertPolicy.Reset();
+                    if (_alertForm != null) _alertForm.Hide();
+                }
+            });
+            _miAlert.Checked = _cfg.AlertPopup;
             _miThrough = new ToolStripMenuItem("鼠标穿透（点不到窗口）", null, delegate
             {
                 SetClickThrough(!_clickThrough);
@@ -1244,6 +1531,7 @@ namespace ProxyHud
 
             _menu.Items.Add(_miCollapse);
             _menu.Items.Add(_miRefresh);
+            _menu.Items.Add(_miAlert);
             _menu.Items.Add(new ToolStripSeparator());
             _menu.Items.Add(_miTop);
             _menu.Items.Add(_miDock);
@@ -1369,6 +1657,53 @@ namespace ProxyHud
                 _lastVersion = v;
                 Invalidate();
             }
+            CheckAlert();
+        }
+
+        // 判定为异常并稳定持续 AlertDelaySeconds 后，弹一次置顶警告窗。
+        private void CheckAlert()
+        {
+            Snapshot s = _mon.Current;
+            string verdict = Verdict(s);
+            if (!_cfg.AlertPopup)
+            {
+                _alertPolicy.Reset();
+                return;
+            }
+            string alertVerdict;
+            if (_alertPolicy.Evaluate(verdict, DateTime.UtcNow, _cfg.AlertDelaySeconds, out alertVerdict))
+            {
+                Dbg.Write("alert: " + alertVerdict);
+                ShowAlert(alertVerdict, s);
+            }
+            else if (!Judge.IsAbnormal(verdict) && _alertForm != null && _alertForm.Visible)
+            {
+                _alertForm.ShowRecovered();
+            }
+        }
+
+        private void ShowAlert(string verdict, Snapshot s)
+        {
+            if (_alertForm == null)
+                _alertForm = new AlertForm(delegate { _mon.RequestProbe(); });
+            _alertForm.ShowAlert(verdict, s, _cfg.ExpectedCountry);
+
+            Rectangle wa = Screen.FromControl(this).WorkingArea;
+            int x = wa.Right - _alertForm.Width - 16;
+            int y = wa.Bottom - _alertForm.Height - 16;
+            Rectangle target = new Rectangle(x, y, _alertForm.Width, _alertForm.Height);
+            if (target.IntersectsWith(Bounds))
+            {
+                // 避开悬浮窗：优先放到悬浮窗下方，放不下就放到上方。
+                int below = Bottom + 12;
+                if (below + _alertForm.Height <= wa.Bottom - 8) y = below;
+                else y = Top - _alertForm.Height - 12;
+                if (y < wa.Top + 8) y = wa.Top + 8;
+            }
+            _alertForm.Location = new Point(x, y);
+            if (!_alertForm.Visible) _alertForm.Show();
+            else _alertForm.BringToFront();
+            try { System.Media.SystemSounds.Exclamation.Play(); } catch { }
         }
 
         // ---------------- 绘制
@@ -1549,6 +1884,7 @@ namespace ProxyHud
         {
             SaveLayout();
             try { _ui.Stop(); _iconPulse.Stop(); } catch { }
+            try { if (_alertForm != null && !_alertForm.IsDisposed) _alertForm.Close(); } catch { }
             try { if (_tray != null) { _tray.Visible = false; _tray.Dispose(); } } catch { }
             try { _mon.Dispose(); } catch { }
             try
