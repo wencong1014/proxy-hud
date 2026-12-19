@@ -1234,6 +1234,18 @@ namespace ProxyHud
         private const int WM_SETTINGCHANGE = 0x001A;
         private const int WM_DISPLAYCHANGE = 0x007E;
         private const int WM_DPICHANGED = 0x02E0;
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOACTIVATE = 0x0010;
+        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT
+        {
+            public int X;
+            public int Y;
+            public POINT(int x, int y) { X = x; Y = y; }
+        }
 
         [DllImport("user32.dll")]
         private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
@@ -1241,6 +1253,10 @@ namespace ProxyHud
         private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int nValue);
         [DllImport("user32.dll")]
         private static extern bool DestroyIcon(IntPtr hIcon);
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint flags);
+        [DllImport("user32.dll")]
+        private static extern IntPtr WindowFromPoint(POINT point);
 
         private static readonly Color C_BG = Color.FromArgb(255, 20, 22, 26);
         private static readonly Color C_TEXT = Color.FromArgb(255, 229, 231, 235);
@@ -1269,6 +1285,7 @@ namespace ProxyHud
         private Rectangle _edgeShown;       // 贴边时的完整位置（缩回时窗口也不移动，靠 Region 裁剪）
         private DateTime _edgeLeaveAt = DateTime.MinValue;
         private DateTime _edgeHoldUntil = DateTime.MinValue;
+        private DateTime _lastTopMostAt = DateTime.MinValue;
         private bool _docked;
         private bool _dragging;
         private bool _dragMoved;
@@ -1322,7 +1339,7 @@ namespace ProxyHud
 
             _iconPulse = new System.Windows.Forms.Timer();
             _iconPulse.Interval = 2000;
-            _iconPulse.Tick += delegate { UpdateTrayText(); };
+            _iconPulse.Tick += delegate { UpdateTrayText(); EnsureTopMost(); };
             _iconPulse.Start();
 
             _edgePoll = new System.Windows.Forms.Timer();
@@ -1604,6 +1621,8 @@ namespace ProxyHud
             ApplyEdgeOpacity(false);
             UpdateShape();
             Invalidate();
+            _lastTopMostAt = DateTime.UtcNow;
+            AssertTopMost();
             SaveLayout();
             Dbg.Write("edge dock: " + EdgeName(best));
         }
@@ -1617,6 +1636,50 @@ namespace ProxyHud
             ApplyEdgeOpacity(hidden);
             UpdateShape();
             Invalidate();
+            if (!hidden)
+            {
+                _lastTopMostAt = DateTime.UtcNow;
+                AssertTopMost();
+            }
+        }
+
+        // ---------------- 置顶保护
+        // TopMost 只能保证在普通窗口之上；别的“始终置顶”窗口、任务管理器、播放器等
+        // 仍然可能压在上面。贴边时定期检查可见区域，被压住就重新置顶，不抢焦点。
+        private void EnsureTopMost()
+        {
+            if (!TopMost || !Visible || !IsHandleCreated || IsDisposed) return;
+            if (_edge == DockEdge.None || _dragging) return;
+            if (_menu != null && _menu.Visible) return;
+            if (_alertForm != null && !_alertForm.IsDisposed && _alertForm.Visible) return;
+            if ((DateTime.UtcNow - _lastTopMostAt).TotalMilliseconds < 1200) return;
+            bool covered = _clickThrough || IsCoveredByOther();
+            if (!covered) return;
+            _lastTopMostAt = DateTime.UtcNow;
+            AssertTopMost();
+        }
+
+        private bool IsCoveredByOther()
+        {
+            if (_edgeHidden)
+            {
+                Rectangle sl = EdgeSliverRect();
+                Point p = new Point(Left + sl.Left + sl.Width / 2, Top + sl.Top + sl.Height / 2);
+                return WindowFromPoint(new POINT(p.X, p.Y)) != Handle;
+            }
+            int[] xs = { 10, Width / 2, Width - 10 };
+            int[] ys = { 10, Height / 2, Height - 10 };
+            for (int i = 0; i < xs.Length; i++)
+                for (int j = 0; j < ys.Length; j++)
+                    if (WindowFromPoint(new POINT(Left + xs[i], Top + ys[j])) != Handle) return true;
+            return false;
+        }
+
+        private void AssertTopMost()
+        {
+            if (!TopMost || !IsHandleCreated || IsDisposed) return;
+            try { SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
+            catch { }
         }
 
         // 悬停检测：缩回时等鼠标进细条；展开时等鼠标离开（右键菜单打开 / 拖动中不缩回）
@@ -1648,6 +1711,8 @@ namespace ProxyHud
             _edgeHoldUntil = DateTime.UtcNow.AddSeconds(4);
             _edgeLeaveAt = DateTime.MinValue;
             if (_edgeHidden) SetEdgeHidden(false);
+            _lastTopMostAt = DateTime.UtcNow;
+            AssertTopMost();
         }
 
         // 任务栏位置/大小、分辨率、DPI 变化后重新贴边或钳制。
