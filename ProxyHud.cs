@@ -405,6 +405,8 @@ namespace ProxyHud
         private DateTime _lastFast = DateTime.MinValue;
         private DateTime _lastProbe = DateTime.MinValue;
         private string _lastChain = "";
+        // 每条连接的累计字节数（key = 连接 id），用来算出“这一秒谁在跑流量”。
+        private readonly Dictionary<string, long> _connBytes = new Dictionary<string, long>(StringComparer.Ordinal);
         private bool _chainChanged;
         private bool _forceProbe;
         private int _version;
@@ -650,13 +652,17 @@ namespace ProxyHud
         }
 
         // ---- 解析
-        private static void ParseConnections(string json, out long down, out long up, out int conns, out string chain)
+        // 节点名只认“此刻还在跑流量”的那个节点：切节点后旧连接可能还挂着，
+        // 它们的历史流量不该继续霸占显示。
+        private void ParseConnections(string json, out long down, out long up, out int conns, out string chain)
         {
             down = FindLong(json, "\"downloadTotal\":", 0, json.Length);
             up = FindLong(json, "\"uploadTotal\":", 0, json.Length);
             conns = 0;
-            Dictionary<string, long> tally = new Dictionary<string, long>(StringComparer.Ordinal);
+            Dictionary<string, long> delta = new Dictionary<string, long>(StringComparer.Ordinal);
+            Dictionary<string, long> cur = new Dictionary<string, long>(StringComparer.Ordinal);
             int idx = 0;
+            int seq = 0;
             while (true)
             {
                 int p = json.IndexOf("\"chains\":[", idx, StringComparison.Ordinal);
@@ -667,22 +673,33 @@ namespace ProxyHud
                 int end = quote >= 0 ? json.IndexOf('"', quote + 1) : -1;
                 if (quote >= 0 && end > quote)
                 {
-                    string first = json.Substring(quote + 1, end - quote - 1);
-                    if (first.Length > 0)
+                    string node = json.Substring(quote + 1, end - quote - 1);
+                    if (node.Length > 0)
                     {
                         long bytes = FindLongBackward(json, "\"download\":", p) + FindLongBackward(json, "\"upload\":", p);
-                        long cur;
-                        tally.TryGetValue(first, out cur);
-                        tally[first] = cur + (bytes > 0 ? bytes : 1);
+                        string id = FindStrBackward(json, "\"id\":\"", p);
+                        if (id.Length == 0) id = "#" + seq.ToString(CultureInfo.InvariantCulture);
+                        seq++;
+                        long prev;
+                        long d = 0;
+                        if (_connBytes.TryGetValue(id, out prev) && bytes >= prev) d = bytes - prev;
+                        cur[id] = bytes;
+                        long acc;
+                        delta.TryGetValue(node, out acc);
+                        delta[node] = acc + d;
                     }
                 }
                 idx = q;
             }
+            _connBytes.Clear();
+            foreach (KeyValuePair<string, long> kv in cur) _connBytes[kv.Key] = kv.Value;
+
             string best = "";
-            long bestVal = -1;
-            foreach (KeyValuePair<string, long> kv in tally)
+            long bestVal = 0;
+            foreach (KeyValuePair<string, long> kv in delta)
                 if (kv.Value > bestVal) { bestVal = kv.Value; best = kv.Key; }
-            chain = best;
+            // 小于 1KB/次轮询视为噪声，避免空闲时来回闪
+            chain = bestVal >= 1024 ? best : "";
         }
 
         private static void ParseConfigs(string json, out bool tun, out int port, out string mode)
@@ -732,7 +749,7 @@ namespace ProxyHud
                         object gn;
                         if (global != null && global.TryGetValue("now", out gn) && gn != null)
                         {
-                            string now = gn.ToString();
+                            string now = ResolveNode(proxies, gn.ToString());
                             if (now.Length > 0) return now;
                         }
                     }
@@ -746,7 +763,7 @@ namespace ProxyHud
                     if (p == null) continue;
                     object tv, nv;
                     if (!p.TryGetValue("type", out tv) || tv == null || tv.ToString() != "Selector") continue;
-                    string now = p.TryGetValue("now", out nv) && nv != null ? nv.ToString() : "";
+                    string now = p.TryGetValue("now", out nv) && nv != null ? ResolveNode(proxies, nv.ToString()) : "";
                     if (now.Length == 0) continue;
                     int score = 0;
                     if (kv.Key == "节点选择") score += 100;
@@ -759,6 +776,26 @@ namespace ProxyHud
                 return best;
             }
             catch { return ""; }
+        }
+
+        // 组里选中的可能还是另一个组（例如 GLOBAL -> 节点选择 -> RackNerd-Hy2），
+        // 一直追到真实节点为止，别把组名当成节点名显示。
+        private static string ResolveNode(Dictionary<string, object> proxies, string name)
+        {
+            for (int i = 0; i < 6; i++)
+            {
+                if (name == null || name.Length == 0) return "";
+                object po;
+                if (!proxies.TryGetValue(name, out po)) return name;
+                Dictionary<string, object> p = po as Dictionary<string, object>;
+                if (p == null) return name;
+                object nv;
+                if (!p.TryGetValue("now", out nv) || nv == null) return name;
+                string next = nv.ToString();
+                if (next.Length == 0 || next == name) return name;
+                name = next;
+            }
+            return name;
         }
 
         private static long FindLong(string s, string key, int from, int to)
@@ -795,6 +832,17 @@ namespace ProxyHud
                 if (v > 900000000000000000L) break;
             }
             return any ? v : 0;
+        }
+
+        private static string FindStrBackward(string s, string key, int before)
+        {
+            if (before <= 0) return "";
+            int p = s.LastIndexOf(key, before - 1, StringComparison.Ordinal);
+            if (p < 0) return "";
+            int i = p + key.Length;
+            int e = s.IndexOf('"', i);
+            if (e <= i) return "";
+            return s.Substring(i, e - i);
         }
 
         private static string JsonStr(string json, string key)
