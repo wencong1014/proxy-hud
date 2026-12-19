@@ -26,7 +26,7 @@ namespace ProxyHud
         public int IpCheckIntervalSeconds = 600;
         public int RateIntervalMs = 1000;
         public int Opacity = 88;
-        public bool StartCollapsed = false;
+        public bool EdgeDock = true;
         public bool AlertPopup = true;
         public int AlertDelaySeconds = 5;
         public string Secret = "set-your-secret";
@@ -54,7 +54,7 @@ namespace ProxyHud
                             case "ipcheckintervalseconds": c.IpCheckIntervalSeconds = int.Parse(v, CultureInfo.InvariantCulture); break;
                             case "rateintervalms": c.RateIntervalMs = int.Parse(v, CultureInfo.InvariantCulture); break;
                             case "opacity": c.Opacity = int.Parse(v, CultureInfo.InvariantCulture); break;
-                            case "startcollapsed": c.StartCollapsed = (v == "1" || v.ToLowerInvariant() == "true"); break;
+                            case "edgedock": c.EdgeDock = !(v == "0" || v.ToLowerInvariant() == "false"); break;
                             case "alertpopup": c.AlertPopup = (v == "1" || v.ToLowerInvariant() == "true"); break;
                             case "alertdelayseconds": c.AlertDelaySeconds = int.Parse(v, CultureInfo.InvariantCulture); break;
                             case "secret": if (v.Length > 0) c.Secret = v; break;
@@ -92,8 +92,8 @@ namespace ProxyHud
             sb.AppendLine("# 窗口不透明度（30-100）");
             sb.AppendLine("Opacity=" + Opacity.ToString(CultureInfo.InvariantCulture));
             sb.AppendLine("");
-            sb.AppendLine("# 启动时是否直接收起（true / false）");
-            sb.AppendLine("StartCollapsed=" + (StartCollapsed ? "true" : "false"));
+            sb.AppendLine("# 拖到屏幕左 / 上 / 右边缘时自动吸附，鼠标悬停展开、离开自动缩回（true / false）");
+            sb.AppendLine("EdgeDock=" + (EdgeDock ? "true" : "false"));
             sb.AppendLine("");
             sb.AppendLine("# 代理状态异常时是否弹窗警告（true / false）");
             sb.AppendLine("AlertPopup=" + (AlertPopup ? "true" : "false"));
@@ -928,19 +928,6 @@ namespace ProxyHud
             return "";
         }
 
-        // 收起态用的短标签
-        public static string ShortTag(Snapshot s, string expectedCountry)
-        {
-            string v = Verdict(s, expectedCountry);
-            if (v == "TUN正常") return "TUN";
-            if (v == "系统代理正常") return "SYS";
-            if (v == "直连模式" || v == "未走代理") return "直连";
-            if (v.StartsWith("出口不符", StringComparison.Ordinal)) return "不符";
-            if (v == "TUN路由缺失") return "缺路由";
-            if (v == "出口异常") return "异常";
-            if (v == "权限不足") return "权限";
-            return "×";
-        }
         public static bool IsRealProxy(string name)
         {
             if (string.IsNullOrEmpty(name)) return false;
@@ -1230,10 +1217,16 @@ namespace ProxyHud
     internal sealed class HudForm : Form
     {
         private const int EXPANDED_H = 106;
-        private const int COLLAPSED_H = 26;
         private const int W = 300;
         private const int EDGE_MARGIN = 8;
         private const int DRAG_THRESHOLD = 3;
+        private const int PEEL = 4;            // 贴边隐藏后留在屏幕上的细条宽度
+        private const int SNAP_DIST = 28;      // 松手时距边缘多少像素内自动吸附
+        private const int SLIDE_MS = 140;      // 滑出 / 缩回时长
+        private const int EDGE_POLL_MS = 80;   // 悬停检测轮询间隔
+        private const int HIDE_DELAY_MS = 350; // 鼠标离开后多久缩回
+
+        private enum DockEdge { None, Top, Left, Right }
 
         private const int GWL_EXSTYLE = -20;
         private const int WS_EX_TRANSPARENT = 0x00000020;
@@ -1266,11 +1259,22 @@ namespace ProxyHud
         private readonly string _dir;
         private NotifyIcon _tray;
         private ContextMenuStrip _menu;
-        private ToolStripMenuItem _miCollapse, _miThrough, _miTop, _miRefresh, _miDock, _miAlert;
+        private ToolStripMenuItem _miEdge, _miThrough, _miTop, _miRefresh, _miDock, _miAlert;
         private readonly System.Windows.Forms.Timer _ui;
         private readonly System.Windows.Forms.Timer _iconPulse;
+        private readonly System.Windows.Forms.Timer _edgePoll;
+        private readonly System.Windows.Forms.Timer _edgeAnim;
 
-        private bool _collapsed;
+        private DockEdge _edge = DockEdge.None;
+        private bool _edgeHidden;           // 已缩回，只剩细条
+        private bool _edgeSliding;          // 正在滑出 / 缩回
+        private int _edgePos;               // Top 存 X；Left / Right 存 Y
+        private Rectangle _edgeShown;       // 展开时贴边的完整位置
+        private DateTime _edgeLeaveAt = DateTime.MinValue;
+        private DateTime _edgeHoldUntil = DateTime.MinValue;
+        private DateTime _slideStart;
+        private int _slideFromX, _slideFromY, _slideToX, _slideToY;
+        private bool _slideShow;
         private bool _docked;
         private bool _dragging;
         private bool _dragMoved;
@@ -1298,8 +1302,9 @@ namespace ProxyHud
             StartPosition = FormStartPosition.Manual;
             BackColor = C_BG;
             DoubleBuffered = true;
-            MinimumSize = new Size(W, COLLAPSED_H);
+            MinimumSize = new Size(W, EXPANDED_H);
             MaximumSize = new Size(W, EXPANDED_H);
+            Height = EXPANDED_H;
             try { Opacity = _cfg.Opacity / 100.0; } catch { }
             Text = "ProxyHud";
 
@@ -1311,7 +1316,7 @@ namespace ProxyHud
             _fTiny = MakeFont("Microsoft YaHei UI", 8f, FontStyle.Regular);
 
             LoadLayout();
-            ApplyCollapsed(_collapsed, false);
+            UpdateShape();
             SaveLayout();
             BuildMenu();
             BuildTray();
@@ -1325,6 +1330,15 @@ namespace ProxyHud
             _iconPulse.Interval = 2000;
             _iconPulse.Tick += delegate { UpdateTrayText(); };
             _iconPulse.Start();
+
+            _edgePoll = new System.Windows.Forms.Timer();
+            _edgePoll.Interval = EDGE_POLL_MS;
+            _edgePoll.Tick += delegate { EdgeTick(); };
+            _edgePoll.Start();
+
+            _edgeAnim = new System.Windows.Forms.Timer();
+            _edgeAnim.Interval = 15;
+            _edgeAnim.Tick += delegate { EdgeAnimTick(); };
         }
 
         private static Font MakeFont(string family, float size, FontStyle style)
@@ -1346,12 +1360,36 @@ namespace ProxyHud
         }
 
         // ---------------- 布局记忆
+        private static DockEdge ParseEdge(string v)
+        {
+            v = (v ?? "").Trim().ToLowerInvariant();
+            if (v == "top") return DockEdge.Top;
+            if (v == "left") return DockEdge.Left;
+            if (v == "right") return DockEdge.Right;
+            return DockEdge.None;
+        }
+
+        private static string EdgeName(DockEdge e)
+        {
+            if (e == DockEdge.Top) return "top";
+            if (e == DockEdge.Left) return "left";
+            if (e == DockEdge.Right) return "right";
+            return "";
+        }
+
+        private static int ClampInt(int v, int lo, int hi)
+        {
+            if (hi < lo) hi = lo;
+            return v < lo ? lo : (v > hi ? hi : v);
+        }
+
         private void LoadLayout()
         {
-            _collapsed = _cfg.StartCollapsed;
-            Rectangle wa = Screen.PrimaryScreen.WorkingArea;
-            Point def = new Point(wa.Right - W - 16, wa.Top + 16);
+            Rectangle wa0 = Screen.PrimaryScreen.WorkingArea;
+            Point def = new Point(wa0.Right - W - 16, wa0.Top + 16);
             Point loc = def;
+            DockEdge edge = DockEdge.None;
+            int edgePos = 0;
             string p = Path.Combine(_dir, "layout.ini");
             if (File.Exists(p))
             {
@@ -1366,27 +1404,55 @@ namespace ProxyHud
                         string v = line.Substring(eq + 1).Trim();
                         if (k == "x") loc.X = int.Parse(v, CultureInfo.InvariantCulture);
                         else if (k == "y") loc.Y = int.Parse(v, CultureInfo.InvariantCulture);
-                        else if (k == "collapsed") _collapsed = (v == "1");
+                        else if (k == "edge") edge = ParseEdge(v);
+                        else if (k == "edgepos") edgePos = int.Parse(v, CultureInfo.InvariantCulture);
                         else if (k == "dock") _docked = (v.ToLowerInvariant() == "bottom-right");
                     }
                 }
-                catch { loc = def; }
+                catch { loc = def; edge = DockEdge.None; }
             }
+            if (!_cfg.EdgeDock) edge = DockEdge.None;
+
             bool visible = false;
             foreach (Screen sc in Screen.AllScreens)
                 if (sc.WorkingArea.IntersectsWith(new Rectangle(loc, new Size(80, 24)))) visible = true;
-            if (!visible) loc = def;
-            Location = loc;
+
+            if (edge != DockEdge.None && visible)
+            {
+                Screen sc = null;
+                foreach (Screen s in Screen.AllScreens)
+                    if (s.Bounds.Contains(loc.X + W / 2, loc.Y + EXPANDED_H / 2)) { sc = s; break; }
+                if (sc == null) sc = Screen.FromPoint(loc);
+                Rectangle wa = sc.WorkingArea;
+                _edge = edge;
+                _docked = false;
+                if (edge == DockEdge.Top) _edgePos = ClampInt(edgePos, wa.Left, Math.Max(wa.Left, wa.Right - W));
+                else _edgePos = ClampInt(edgePos, wa.Top, Math.Max(wa.Top, wa.Bottom - EXPANDED_H));
+                _edgeShown = EdgeShownRect(wa, _edge, _edgePos);
+                _edgeHidden = false;
+                Location = _edgeShown.Location;
+                // 启动后先完整显示一小会儿，鼠标不在上面再缩回
+                _edgeHoldUntil = DateTime.UtcNow.AddMilliseconds(1500);
+            }
+            else
+            {
+                if (!visible) loc = def;
+                Location = loc;
+                _edge = DockEdge.None;
+            }
         }
 
         private void SaveLayout()
         {
             try
             {
+                bool edgeOn = _edge != DockEdge.None;
+                Point shown = (edgeOn && _edgeShown.Width > 0) ? _edgeShown.Location : Location;
                 StringBuilder sb = new StringBuilder();
-                sb.AppendLine("x=" + Location.X.ToString(CultureInfo.InvariantCulture));
-                sb.AppendLine("y=" + Location.Y.ToString(CultureInfo.InvariantCulture));
-                sb.AppendLine("collapsed=" + (_collapsed ? "1" : "0"));
+                sb.AppendLine("x=" + shown.X.ToString(CultureInfo.InvariantCulture));
+                sb.AppendLine("y=" + shown.Y.ToString(CultureInfo.InvariantCulture));
+                sb.AppendLine("edge=" + EdgeName(_edge));
+                sb.AppendLine("edgepos=" + (edgeOn ? _edgePos : 0).ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("dock=" + (_docked ? "bottom-right" : ""));
                 File.WriteAllText(Path.Combine(_dir, "layout.ini"), sb.ToString(), new UTF8Encoding(false));
             }
@@ -1410,11 +1476,24 @@ namespace ProxyHud
         private void ConstrainToWorkArea(Screen screen)
         {
             if (IsDisposed) return;
+            if (_edge != DockEdge.None)
+            {
+                if (_edgeAnim != null) _edgeAnim.Stop();
+                _edgeSliding = false;
+                if (screen == null) screen = Screen.FromRectangle(_edgeShown);
+                if (screen == null) screen = Screen.PrimaryScreen;
+                Rectangle edgeWa = screen.WorkingArea;
+                if (_edge == DockEdge.Top) _edgePos = ClampInt(_edgePos, edgeWa.Left, Math.Max(edgeWa.Left, edgeWa.Right - W));
+                else _edgePos = ClampInt(_edgePos, edgeWa.Top, Math.Max(edgeWa.Top, edgeWa.Bottom - EXPANDED_H));
+                _edgeShown = EdgeShownRect(edgeWa, _edge, _edgePos);
+                Location = _edgeHidden ? EdgeHiddenPoint(edgeWa, _edge, _edgePos) : _edgeShown.Location;
+                return;
+            }
             if (screen == null) screen = Screen.FromRectangle(Bounds);
             Rectangle wa = screen.WorkingArea;
             if (_docked)
             {
-                // 停靠状态：始终贴在工作区右下角；展开/收起时底边不动，向上长。
+                // 停靠到任务栏上方：始终贴在工作区右下角。
                 Location = new Point(wa.Right - Width - EDGE_MARGIN, wa.Bottom - Height - EDGE_MARGIN);
             }
             else
@@ -1423,13 +1502,211 @@ namespace ProxyHud
             }
         }
 
+        private static Rectangle EdgeShownRect(Rectangle wa, DockEdge e, int pos)
+        {
+            if (e == DockEdge.Top) return new Rectangle(pos, wa.Top, W, EXPANDED_H);
+            if (e == DockEdge.Left) return new Rectangle(wa.Left, pos, W, EXPANDED_H);
+            return new Rectangle(wa.Right - W, pos, W, EXPANDED_H);
+        }
+
+        // 缩回时窗口移出工作区，只在贴边一侧留下 PEEL 像素宽的细条
+        private static Point EdgeHiddenPoint(Rectangle wa, DockEdge e, int pos)
+        {
+            Rectangle r = EdgeShownRect(wa, e, pos);
+            if (e == DockEdge.Top) return new Point(r.X, wa.Top - (EXPANDED_H - PEEL));
+            if (e == DockEdge.Left) return new Point(wa.Left - (W - PEEL), r.Y);
+            return new Point(wa.Right - PEEL, r.Y);
+        }
+
+        // 缩回时鼠标进入这个区域就滑出（可见细条 + 一点容差）
+        private static Rectangle EdgeTriggerRect(Rectangle wa, DockEdge e, int pos)
+        {
+            Rectangle r = EdgeShownRect(wa, e, pos);
+            if (e == DockEdge.Top) return new Rectangle(r.X - 6, wa.Top, W + 12, PEEL + 8);
+            if (e == DockEdge.Left) return new Rectangle(wa.Left, r.Y - 6, PEEL + 8, EXPANDED_H + 12);
+            return new Rectangle(wa.Right - PEEL - 8, r.Y - 6, PEEL + 8, EXPANDED_H + 12);
+        }
+
+        // 缩回后的 4px 细条用完全不透明显示，避免低不透明度设置下细条看不清
+        private void ApplyEdgeOpacity(bool hiddenSliver)
+        {
+            try { Opacity = hiddenSliver ? 1.0 : _cfg.Opacity / 100.0; } catch { }
+        }
+
+        private Screen EdgeScreen()
+        {
+            Screen sc = Screen.FromRectangle(_edgeShown);
+            return sc ?? Screen.PrimaryScreen;
+        }
+
         private void SetDocked(bool on, bool save)
         {
+            if (on) ClearEdge(false);
             _docked = on;
             if (_miDock != null) _miDock.Checked = on;
             ConstrainToWorkArea();
+            UpdateShape();
             Invalidate();
             if (save) SaveLayout();
+        }
+
+        private void ToggleEdgeDock()
+        {
+            _cfg.EdgeDock = !_cfg.EdgeDock;
+            if (_miEdge != null) _miEdge.Checked = _cfg.EdgeDock;
+            if (!_cfg.EdgeDock)
+            {
+                ClearEdge(true);
+                SaveLayout();
+            }
+            else
+            {
+                TrySnapEdge();
+            }
+        }
+
+        // 取消贴边状态；restoreShown = 缩回状态时先把窗口移回屏幕内
+        private void ClearEdge(bool restoreShown)
+        {
+            if (_edge == DockEdge.None) return;
+            Rectangle shown = _edgeShown;
+            bool off = _edgeHidden || _edgeSliding;
+            if (_edgeAnim != null) _edgeAnim.Stop();
+            _edgeSliding = false;
+            _edge = DockEdge.None;
+            _edgeHidden = false;
+            _edgeShown = Rectangle.Empty;
+            _edgeLeaveAt = DateTime.MinValue;
+            _edgeHoldUntil = DateTime.MinValue;
+            ApplyEdgeOpacity(false);
+            if (restoreShown && off && shown.Width > 0) Location = shown.Location;
+            UpdateShape();
+            Invalidate();
+        }
+
+        // 拖动松手：离上 / 左 / 右工作区边缘够近就吸附
+        private void TrySnapEdge()
+        {
+            if (!_cfg.EdgeDock) { SaveLayout(); return; }
+            Screen sc = Screen.FromRectangle(Bounds);
+            if (sc == null) sc = Screen.PrimaryScreen;
+            Rectangle wa = sc.WorkingArea;
+            int dTop = Math.Abs(Top - wa.Top);
+            int dLeft = Math.Abs(Left - wa.Left);
+            int dRight = Math.Abs(Right - wa.Right);
+            DockEdge best = DockEdge.None;
+            int bestD = SNAP_DIST + 1;
+            if (dTop < bestD) { bestD = dTop; best = DockEdge.Top; }
+            if (dLeft < bestD) { bestD = dLeft; best = DockEdge.Left; }
+            if (dRight < bestD) { bestD = dRight; best = DockEdge.Right; }
+            if (best == DockEdge.None)
+            {
+                SaveLayout();
+                return;
+            }
+            if (_docked)
+            {
+                _docked = false;
+                if (_miDock != null) _miDock.Checked = false;
+            }
+            _edge = best;
+            if (best == DockEdge.Top) _edgePos = ClampInt(Left, wa.Left, Math.Max(wa.Left, wa.Right - W));
+            else _edgePos = ClampInt(Top, wa.Top, Math.Max(wa.Top, wa.Bottom - EXPANDED_H));
+            _edgeHidden = false;
+            _edgeSliding = false;
+            if (_edgeAnim != null) _edgeAnim.Stop();
+            _edgeShown = EdgeShownRect(wa, best, _edgePos);
+            Location = _edgeShown.Location;
+            _edgeLeaveAt = DateTime.MinValue;
+            _edgeHoldUntil = DateTime.MinValue;
+            UpdateShape();
+            Invalidate();
+            SaveLayout();
+            Dbg.Write("edge dock: " + EdgeName(best));
+        }
+
+        // 悬停检测：缩回时等鼠标进细条；展开时等鼠标离开（右键菜单打开 / 拖动中不缩回）
+        private void EdgeTick()
+        {
+            if (!_cfg.EdgeDock || _edge == DockEdge.None || _edgeSliding || _dragging) return;
+            Screen sc = EdgeScreen();
+            if (sc == null) return;
+            Rectangle wa = sc.WorkingArea;
+            Rectangle trigger = EdgeTriggerRect(wa, _edge, _edgePos);
+            Point c = Cursor.Position;
+
+            if (_edgeHidden)
+            {
+                if (trigger.Contains(c)) BeginEdgeSlide(true);
+                return;
+            }
+            if (_menu != null && _menu.Visible) { _edgeLeaveAt = DateTime.MinValue; return; }
+            if (Bounds.Contains(c) || trigger.Contains(c)) { _edgeLeaveAt = DateTime.MinValue; return; }
+            if (_edgeHoldUntil > DateTime.UtcNow) { _edgeLeaveAt = DateTime.MinValue; return; }
+            if (_edgeLeaveAt == DateTime.MinValue) { _edgeLeaveAt = DateTime.UtcNow; return; }
+            if ((DateTime.UtcNow - _edgeLeaveAt).TotalMilliseconds >= HIDE_DELAY_MS) BeginEdgeSlide(false);
+        }
+
+        private void BeginEdgeSlide(bool show)
+        {
+            if (_edge == DockEdge.None) return;
+            Screen sc = EdgeScreen();
+            if (sc == null) return;
+            Rectangle wa = sc.WorkingArea;
+            _edgeShown = EdgeShownRect(wa, _edge, _edgePos);
+            Point to = show ? _edgeShown.Location : EdgeHiddenPoint(wa, _edge, _edgePos);
+            Point from = Location;
+            _slideFromX = from.X; _slideFromY = from.Y;
+            _slideToX = to.X; _slideToY = to.Y;
+            _slideShow = show;
+            if (show) { _edgeHidden = false; ApplyEdgeOpacity(false); }
+            _edgeLeaveAt = DateTime.MinValue;
+            if (from == to)
+            {
+                _edgeHidden = !show;
+                ApplyEdgeOpacity(!show);
+                _edgeSliding = false;
+                UpdateShape();
+                Invalidate();
+                return;
+            }
+            _slideStart = DateTime.UtcNow;
+            _edgeSliding = true;
+            if (_edgeAnim != null) { _edgeAnim.Stop(); _edgeAnim.Start(); }
+            UpdateShape();
+            Invalidate();
+        }
+
+        private void EdgeAnimTick()
+        {
+            if (_edge == DockEdge.None) { _edgeAnim.Stop(); _edgeSliding = false; return; }
+            double t = (DateTime.UtcNow - _slideStart).TotalMilliseconds / SLIDE_MS;
+            if (t >= 1.0) t = 1.0;
+            double e = 1.0 - (1.0 - t) * (1.0 - t);
+            int x = _slideFromX + (int)Math.Round((_slideToX - _slideFromX) * e);
+            int y = _slideFromY + (int)Math.Round((_slideToY - _slideFromY) * e);
+            Location = new Point(x, y);
+            if (t >= 1.0)
+            {
+                _edgeAnim.Stop();
+                _edgeSliding = false;
+                if (!_slideShow)
+                {
+                    _edgeHidden = true;
+                    _edgeLeaveAt = DateTime.MinValue;
+                    ApplyEdgeOpacity(true);
+                    Invalidate();
+                }
+            }
+        }
+
+        // 托盘左键：贴边缩回时拉出来并停 4 秒，免得鼠标一离开又立刻缩回
+        private void ShowHudFromTray()
+        {
+            if (_edge == DockEdge.None) return;
+            _edgeHoldUntil = DateTime.UtcNow.AddSeconds(4);
+            _edgeLeaveAt = DateTime.MinValue;
+            if (_edgeHidden || (_edgeSliding && !_slideShow)) BeginEdgeSlide(true);
         }
 
         // 任务栏位置/大小、分辨率、DPI 变化后重新贴边或钳制。
@@ -1474,32 +1751,14 @@ namespace ProxyHud
 
         private void UpdateShape()
         {
-            using (GraphicsPath gp = RoundRect(new Rectangle(0, 0, Width, Height), _collapsed ? 7 : 11))
+            // 贴边时为直角（紧贴屏幕边缘），自由放置时圆角
+            int radius = _edge != DockEdge.None ? 0 : 11;
+            using (GraphicsPath gp = RoundRect(new Rectangle(0, 0, Width, Height), radius))
             {
                 Region old = Region;
                 Region = new Region(gp);
                 if (old != null) old.Dispose();
             }
-        }
-
-        private void ApplyCollapsed(bool collapsed, bool save)
-        {
-            // 先记住还在哪块屏，再改高度；避免上下叠放的显示器在变高后被误判到下一块屏。
-            Screen screenBefore = Screen.FromRectangle(Bounds);
-            _collapsed = collapsed;
-            int targetH = collapsed ? COLLAPSED_H : EXPANDED_H;
-            if (Height != targetH)
-            {
-                int top = Top;
-                Height = targetH;
-                Top = top;
-            }
-            // 展开态过高时向上推回工作区；停靠时由这里保持底边。
-            ConstrainToWorkArea(screenBefore);
-            UpdateShape();
-            Invalidate();
-            if (_miCollapse != null) _miCollapse.Text = _collapsed ? "展开" : "收起";
-            if (save) SaveLayout();
         }
 
         // ---------------- 托盘
@@ -1514,7 +1773,7 @@ namespace ProxyHud
             {
                 if (e.Button != MouseButtons.Left) return;
                 if (!Visible) { Show(); return; }
-                ApplyCollapsed(!_collapsed, true);
+                ShowHudFromTray();
             };
         }
 
@@ -1542,7 +1801,8 @@ namespace ProxyHud
             _menu = new ContextMenuStrip();
             _menu.Font = MakeFont("Microsoft YaHei UI", 9f, FontStyle.Regular);
 
-            _miCollapse = new ToolStripMenuItem("收起", null, delegate { ApplyCollapsed(!_collapsed, true); });
+            _miEdge = new ToolStripMenuItem("贴边自动隐藏（悬停展开）", null, delegate { ToggleEdgeDock(); });
+            _miEdge.Checked = _cfg.EdgeDock;
             _miRefresh = new ToolStripMenuItem("立即刷新出口 IP", null, delegate { _mon.RequestProbe(); });
             _miAlert = new ToolStripMenuItem("异常时弹窗警告", null, delegate
             {
@@ -1577,7 +1837,7 @@ namespace ProxyHud
             });
             ToolStripMenuItem miExit = new ToolStripMenuItem("退出", null, delegate { Close(); });
 
-            _menu.Items.Add(_miCollapse);
+            _menu.Items.Add(_miEdge);
             _menu.Items.Add(_miRefresh);
             _menu.Items.Add(_miAlert);
             _menu.Items.Add(new ToolStripSeparator());
@@ -1775,13 +2035,18 @@ namespace ProxyHud
             string badge;
             Resolve(s, out dot, out badge);
 
+            // 贴边缩回时只在屏幕边缘露出 PEEL 像素宽的细条，用状态色显示，方便发现
+            if (_edge != DockEdge.None && _edgeHidden)
+            {
+                using (SolidBrush b = new SolidBrush(dot)) g.FillRectangle(b, ClientRectangle);
+                return;
+            }
+
             using (SolidBrush bg = new SolidBrush(C_BG)) g.FillRectangle(bg, ClientRectangle);
 
             // 顶部一条极细的状态色线
             using (SolidBrush b = new SolidBrush(Color.FromArgb(150, dot.R, dot.G, dot.B)))
                 g.FillRectangle(b, 0, 0, Width, 1);
-
-            if (_collapsed) { PaintCollapsed(g, s, dot); return; }
 
             // 圆点
             using (SolidBrush b = new SolidBrush(dot))
@@ -1856,33 +2121,29 @@ namespace ProxyHud
             DrawT(g, Verdict(s), _fTiny, dot, new Rectangle(170, 72, 118, 20), StringAlignment.Far);
         }
 
-        private void PaintCollapsed(Graphics g, Snapshot s, Color dot)
-        {
-            using (SolidBrush b = new SolidBrush(dot)) g.FillEllipse(b, 12, 9, 8, 8);
-
-            string node = NodeLabel(s);
-            int dash = node.LastIndexOf('-');
-            if (dash >= 0 && dash + 2 <= node.Length) node = node.Substring(dash + 1);
-            if (node.Length > 12) node = node.Substring(0, 12);
-            DrawT(g, node, _fTiny, C_TEXT, new Rectangle(26, 3, 86, 20), StringAlignment.Near);
-
-            string rate = "↓" + FmtShort(s.DownRate) + " ↑" + FmtShort(s.UpRate);
-            DrawT(g, rate, _fBadge, s.ApiOk ? C_GREEN : C_FAINT, new Rectangle(112, 3, 108, 20), StringAlignment.Near);
-
-            string tag = Judge.ShortTag(s, _cfg.ExpectedCountry);
-            DrawT(g, tag, _fBadge, dot, new Rectangle(222, 3, 66, 20), StringAlignment.Far);
-        }
-
         // ---------------- 交互
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
             if (e.Button == MouseButtons.Left)
             {
+                Point mouseScreen = PointToScreen(e.Location);
+                if (_edge != DockEdge.None && (_edgeHidden || _edgeSliding))
+                {
+                    // 在细条上按下：先恢复到位再开始拖动，避免坐标错位
+                    if (_edgeAnim != null) _edgeAnim.Stop();
+                    _edgeSliding = false;
+                    _edgeHidden = false;
+                    ApplyEdgeOpacity(false);
+                    if (_edgeShown.Width > 0) Location = _edgeShown.Location;
+                    _edgeLeaveAt = DateTime.MinValue;
+                    UpdateShape();
+                    Invalidate();
+                }
                 _dragging = true;
                 _dragMoved = false;
-                _dragOffset = new Point(e.X, e.Y);
-                _dragStartScreen = PointToScreen(e.Location);
+                _dragOffset = new Point(mouseScreen.X - Left, mouseScreen.Y - Top);
+                _dragStartScreen = mouseScreen;
             }
             else if (e.Button == MouseButtons.Right)
             {
@@ -1900,7 +2161,8 @@ namespace ProxyHud
                 if (Math.Abs(p.X - _dragStartScreen.X) < DRAG_THRESHOLD
                     && Math.Abs(p.Y - _dragStartScreen.Y) < DRAG_THRESHOLD) return;
                 _dragMoved = true;
-                // 手动拖动 = 离开停靠，之后按自由位置记忆。
+                // 手动拖动 = 离开贴边 / 停靠，之后按自由位置记忆。
+                if (_edge != DockEdge.None) ClearEdge(false);
                 if (_docked)
                 {
                     _docked = false;
@@ -1917,21 +2179,21 @@ namespace ProxyHud
             if (_dragging)
             {
                 _dragging = false;
-                if (_dragMoved) SaveLayout();
-                _dragMoved = false;
+                if (_dragMoved)
+                {
+                    _dragMoved = false;
+                    if (_cfg.EdgeDock) TrySnapEdge();
+                    else SaveLayout();
+                }
             }
-        }
-
-        protected override void OnDoubleClick(EventArgs e)
-        {
-            base.OnDoubleClick(e);
-            ApplyCollapsed(!_collapsed, true);
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
             SaveLayout();
             try { _ui.Stop(); _iconPulse.Stop(); } catch { }
+            try { if (_edgePoll != null) { _edgePoll.Stop(); _edgePoll.Dispose(); } } catch { }
+            try { if (_edgeAnim != null) { _edgeAnim.Stop(); _edgeAnim.Dispose(); } } catch { }
             try { if (_alertForm != null && !_alertForm.IsDisposed) _alertForm.Close(); } catch { }
             try { if (_tray != null) { _tray.Visible = false; _tray.Dispose(); } } catch { }
             try { _mon.Dispose(); } catch { }
